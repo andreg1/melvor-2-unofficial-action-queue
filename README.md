@@ -1,0 +1,136 @@
+# Melvor Idle 2: Unofficial Action Queue
+
+> **Unofficial fan mod.** Not affiliated with or endorsed by Games By Malcs or Jagex. Melvor Idle and
+> RuneScape are trademarks of their owners. Use at your own risk; back up your save first.
+
+Queue up skill actions and let them run back to back: *mine copper for 500 actions, then smelt bars
+until the ore runs out, then train Woodcutting to level 50*. The queue runs on the game's own tick,
+so it also keeps going during offline progress, including after the game was closed.
+
+Built against game version **0.11.9-alpha.7**.
+
+## Install
+
+**You need:** Windows, Melvor Idle 2 on Steam, and [PowerShell 7](https://aka.ms/powershell)
+(`winget install Microsoft.PowerShell`). You don't need the .NET SDK or Visual Studio.
+
+1. **Find the game folder.** In Steam, right-click *Melvor Idle 2*, then *Manage → Browse local files*.
+   It's usually `C:\Program Files (x86)\Steam\steamapps\common\Melvor Idle 2`.
+2. **Put this mod in a folder named `ModSource` inside the game folder.** Choose one:
+   - **With git:**
+     ```powershell
+     cd "C:\Program Files (x86)\Steam\steamapps\common\Melvor Idle 2"
+     git clone https://github.com/andreg1/melvor-2-unofficial-action-queue.git ModSource
+     ```
+   - **Without git:** click **Code → Download ZIP** on this page, extract it into the game folder,
+     and rename the extracted folder to `ModSource`.
+
+   You should end up with `...\Melvor Idle 2\ModSource\build.ps1`. The scripts find the game from
+   their parent folder, so the location matters.
+3. **Close the game**, open PowerShell 7 in the `ModSource` folder, and run:
+   ```powershell
+   pwsh -ExecutionPolicy Bypass -File build.ps1   # compiles Mods\ModLoader.dll and Mods\ActionQueue\ActionQueue.dll
+   pwsh -ExecutionPolicy Bypass -File patch.ps1   # adds the mod-loader hook to the game DLL (backs up the original)
+   ```
+   `-ExecutionPolicy Bypass` stops Windows from blocking scripts that came from a downloaded ZIP.
+   On its first run, `patch.ps1` downloads [Mono.Cecil](https://github.com/jbevain/cecil) 0.11.6 from
+   nuget.org and checks its SHA-256 before using it.
+4. **Start the game** and load your character. A **Queue** button appears in the bottom-left corner.
+
+If a script fails with "access denied", run PowerShell as administrator and try again.
+
+**Updating the mod:** run `git pull` (or download the ZIP again), close the game, and run `build.ps1` again.
+
+**After a game update:** Steam overwrites the game DLL when the game updates (or when you verify
+files). Close the game and run `patch.ps1` again. It detects the new original and backs it up first.
+
+## Use
+
+A **Queue** button appears in the bottom-left corner. Drag it to move it, and click it to open the panel.
+
+1. Choose a skill and what to do in the two dropdowns at the top of the panel. Adding an entry never
+   interrupts what you're doing. **Pick running** fills both dropdowns with what you're doing right now.
+   - Locked recipes are shown as "(locked)" and can still be queued. The queue skips them until they unlock.
+   - Anything the game is still hiding from you is left out of the list.
+   - Crafting skills preselect the recipe you have selected in the game.
+2. Choose a **Stop Condition**. These are the game's own options, set up with the game's own
+   item and quantity controls:
+   - **Artisan skills, Cooking, Herblore:** exactly the list from the game's crafting page.
+     That's Recipe Creations, Products Gained, Products Owned, Ingredients Spent,
+     Ingredients Remaining and Reach Level.
+   - **Firemaking:** the same, without Recipe Creations.
+   - **Gathering skills:** Products Gained, Products Owned and Reach Level, plus **Actions Performed**.
+   - **Every skill:** also has **None** (run until the game stops it) and **Time (minutes)**.
+     Offline time counts towards minutes.
+   - **Skills with a Mastery Guild:** also have these mastery options.
+     - **Next Mastery Task** runs until any one unfinished Mastery Guild task for this recipe completes.
+     - **Recipe Mastery Tasks** runs until every Mastery Guild task that mentions this recipe or
+       its products is complete.
+     - Both only appear when the recipe has such tasks. (Entries added with the old
+       "Next Mastery Unlock" option still work.)
+3. Press **Add to queue**. Repeat for as many entries as you want, then press **Start**. If the first
+   entry is the action that's already running, it carries on without restarting.
+
+The queue uses the game's own goal and condition objects to decide when an entry is done.
+The panel shows live progress for the running entry, such as `(1,234/50,000)`.
+
+Entry controls:
+- `^` and `v` reorder entries.
+- `x` removes an entry.
+
+Footer controls:
+- **Skip** ends the current entry.
+- **Loop** restarts from the top after the last entry.
+- **–** (next to X) minimizes the panel to just the status, the current entry's progress and Pause/Skip. **+** expands it again.
+
+How the queue behaves:
+- If an entry can't start (missing materials, level too low), the queue skips it and shows why.
+- If you start a different action by hand, the queue pauses and won't fight you.
+- If you stop the current action by hand, the queue moves on to the next entry.
+- **Offline:** the queue keeps advancing while the game catches up on offline time, both after
+  sleep or alt-tab and after closing the game. Whenever the game saves, the queue's position and the
+  current entry's progress are saved next to it. When that save loads, the queue resumes at the
+  same point before the catch-up runs. If you load a different save (an older backup or a cloud
+  save), the queue loads paused.
+
+Supported skills:
+- Gathering: Woodcutting, Mining, Fishing, Thieving, Agility, Hunting, Astrology.
+- Crafting: every Artisan skill, Cooking, Firemaking and Herblore.
+- Combat is not supported yet.
+
+Each character's queue is saved to
+`%APPDATA%\Games By Malcs\Melvor Idle 2\mods\ActionQueue\queue_<character>.json`.
+
+## Uninstall
+
+- **Turn off just this mod:** create an empty file named `disabled` in `Mods\ActionQueue\`.
+- **Remove everything:** run `pwsh -File patch.ps1 -Restore`, or verify the game files in Steam,
+  then delete the `Mods` folder.
+
+## How it works
+
+The game is Godot 4 + C# (.NET 10) and has no official mod support, so:
+
+- **`patch.ps1`** uses Mono.Cecil to add one method to `GamesByMalcs.Melvor2.Main` and call it at the
+  start of `Main._Ready()`. That method loads `Mods\ModLoader.dll` into the game's own
+  AssemblyLoadContext. If anything fails, it logs the error and the game starts normally.
+- **`ModLoader`** loads every DLL in `Mods\<name>\` and calls any `public static void ModInit(Main main)`
+  it finds. Other mods can use the same loader.
+- **`ActionQueue`** follows `Main.State` to find the running `Game`. It adds a ticking entity to
+  `Game.TickingEntities`, and it counts completed actions from the game's `EventBus.ActionPerformed`.
+  Each skill has a small adapter in `Adapters.cs` that knows how to capture the current target and
+  restart it using the game's own public methods, such as `SelectTree`, `SelectRock` and `SelectRecipe` + `StartCreating`.
+
+No .NET SDK is needed. `build.ps1` uses the Roslyn compiler bundled with PowerShell 7 and compiles
+against the game's own assemblies. Logs go to `%APPDATA%\Games By Malcs\Melvor Idle 2\logs\godot.log`
+and are prefixed with `[ModLoader]` and `[ActionQueue]`.
+
+## Caveats
+
+This modifies the game client of an alpha game that has cloud saves. Use it at your own risk.
+The queue only calls the same methods the game's own buttons call, but a game update can rename
+things. If the log shows `[ActionQueue]` errors after an update, the adapters need updating.
+
+## License
+
+MIT; see [LICENSE](LICENSE). This repository contains no game code or assets.

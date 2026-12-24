@@ -1,0 +1,7 @@
+# Downloaded by patch.ps1
+tools/
+# Build output (build.ps1 writes into the game's Mods folder, but -OutDir builds may land here)
+bin/
+obj/
+*.dll
+*.pdb

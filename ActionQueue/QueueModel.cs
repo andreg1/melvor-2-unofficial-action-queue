@@ -1,0 +1,241 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using GamesByMalcs.Melvor2.Components.Actions;
+using GamesByMalcs.Melvor2.Components.ActionUntilX;
+using GamesByMalcs.Melvor2.Components.Experience;
+using GamesByMalcs.Melvor2.Conditions;
+using GamesByMalcs.Melvor2.Entities;
+using GamesByMalcs.Melvor2.Goals;
+using Godot;
+
+namespace ActionQueue;
+
+public enum StopKind
+{
+    /// <summary>Run until the game stops the action itself (out of materials, bank full, ...). Shown as "None".</summary>
+    UntilStopped = 0,
+    /// <summary>Run for N completed actions (gathering skills; crafting uses the game's "Recipe Creations").</summary>
+    Actions = 1,
+    /// <summary>Run for N minutes of game time (offline time counts).</summary>
+    Minutes = 2,
+    /// <summary>Legacy (v1.0 saves): run until the skill reaches level N. New entries use the game's Reach Level.</summary>
+    Level = 3,
+    /// <summary>One of the game's own stop options (Products Owned, Ingredients Spent, Reach Level, ...).</summary>
+    GameOption = 4,
+    /// <summary>Until the skill's next Mastery Guild bonus unlocks.</summary>
+    MasteryUnlock = 5,
+    /// <summary>Until every Mastery Guild task for this recipe is complete.</summary>
+    MasteryTasks = 6,
+    /// <summary>Until any one unfinished Mastery Guild task for this recipe completes.</summary>
+    MasteryTask = 7,
+}
+
+/// <summary>Persisted form of an entry.</summary>
+public sealed class SavedEntry
+{
+    public string EntityId { get; set; } = "";
+    public string ComponentId { get; set; } = "";
+    public string TargetKey { get; set; } = "";
+    public string Label { get; set; } = "";
+    public StopKind Kind { get; set; }
+    public double Amount { get; set; }
+    public string? OptionType { get; set; }
+    public string? ItemId { get; set; }
+    public string? StopLabel { get; set; }
+}
+
+public sealed class SavedQueue
+{
+    public int Version { get; set; } = 3;
+    public bool Loop { get; set; }
+    public List<SavedEntry> Entries { get; set; } = new();
+    /// <summary>Queue progress at the moment the game last saved (null when it wasn't running).</summary>
+    public SavedRun? Run { get; set; }
+}
+
+/// <summary>
+/// Snapshot of a running queue, taken whenever the game writes its save so the two always agree.
+/// On load it lets the queue carry on through the offline-progress catch-up.
+/// </summary>
+public sealed class SavedRun
+{
+    public int CurrentIndex { get; set; }
+    public string EntityId { get; set; } = "";
+    public string ComponentId { get; set; } = "";
+    public string TargetKey { get; set; } = "";
+    public int ActionsDone { get; set; }
+    public double ElapsedMs { get; set; }
+    public double? GoalProgress { get; set; }
+    /// <summary>UTC time of the game save this belongs to.</summary>
+    public DateTime SavedAtUtc { get; set; }
+}
+
+public sealed class QueueEntry
+{
+    public required string EntityId { get; init; }
+    public required string ComponentId { get; init; }
+    public required string TargetKey { get; init; }
+    public required string Label { get; set; }
+    public StopKind Kind { get; set; }
+    public double Amount { get; set; }
+    /// <summary>For GameOption: the game's option class name, e.g. "OwnProductStopOption".</summary>
+    public string? OptionType { get; set; }
+    /// <summary>For item/currency options: the selected item or currency id.</summary>
+    public string? ItemId { get; set; }
+    /// <summary>Text describing the stop condition (computed on the main thread).</summary>
+    public string? StopLabel { get; set; }
+
+    // Resolved at runtime (null when the save doesn't have this content).
+    public ActionComponent? Component { get; set; }
+    public IActionAdapter? Adapter { get; set; }
+    public object? Target { get; set; }
+    public Texture2D? Icon { get; set; }
+
+    // Progress of the current run.
+    public int ActionsDone;
+    public double ElapsedMs;
+    public string? LastError;
+    private IActiveGoal? _goal;
+    private Condition? _condition;
+    private GamesByMalcs.Melvor2.Components.MasteryGuild.MasteryGuildBonus? _masteryBonus;
+    private List<GamesByMalcs.Melvor2.Components.MasteryGuild.ActiveMasteryGuildTask>? _masteryTasks;
+
+    public bool IsResolved => Component != null && Adapter != null && Target != null;
+
+    public bool IsRunning => IsResolved && Adapters.IsRunning(Adapter!, Component!, Target!);
+
+    public ExperienceComponent? Experience => (Component?.Entity as ILeveledEntity<ExperienceComponent>)?.Experience;
+
+    /// <summary>
+    /// Prepares the stop condition for a new run. Returns an error text when the entry shouldn't
+    /// run (goal already reached, option no longer available), otherwise null.
+    /// </summary>
+    public string? BeginRun()
+    {
+        EndRun();
+        ActionsDone = 0;
+        ElapsedMs = 0;
+        LastError = null;
+
+        switch (Kind)
+        {
+            case StopKind.Level when Experience is { } xp && xp.Level >= (int)Amount:
+                return "level already reached";
+            case StopKind.MasteryUnlock:
+                var guild = MasteryStops.Guild(Component!);
+                if (guild == null) return "this skill has no Mastery Guild";
+                _masteryBonus = MasteryStops.NextUnlock(guild);
+                if (_masteryBonus == null) return "all mastery unlocks already reached";
+                break;
+            case StopKind.MasteryTasks:
+            case StopKind.MasteryTask:
+                _masteryTasks = MasteryStops.RecipeTasks(Component!, Target!).Where(t => !t.IsComplete).ToList();
+                if (_masteryTasks.Count == 0) return "recipe mastery tasks already complete";
+                break;
+            case StopKind.GameOption:
+                var option = StopOptions.Build(Component!, Target!).FirstOrDefault(o => StopOptions.TypeKey(o) == OptionType);
+                if (option == null) return "stop condition not available for this recipe";
+                if (!StopOptions.Apply(option, Amount, ItemId)) return "stop condition item not available";
+                if (!option.IsConfigurationValid) return "goal already reached";
+                if (option.IsCondition)
+                {
+                    _condition = option.CreateCondition();
+                    if (_condition.IsMet) { _condition = null; return "goal already reached"; }
+                }
+                else if (option.IsGoal)
+                {
+                    _goal = option.CreateGoal().CreateActive();
+                    _goal.SetActive();
+                }
+                break;
+        }
+        return null;
+    }
+
+    /// <summary>Progress of the game goal (Recipe Creations, Products Gained, ...) if one is active.</summary>
+    public double? GoalProgress => _goal?.CurrentProgress;
+
+    /// <summary>Puts back progress saved with the game (call right after a successful BeginRun).</summary>
+    public void RestoreProgress(SavedRun run)
+    {
+        ActionsDone = run.ActionsDone;
+        ElapsedMs = run.ElapsedMs;
+        if (_goal != null && run.GoalProgress is { } p && p > 0)
+            _goal.SetCurrentProgress(Math.Min(p, _goal.MaxProgress));
+    }
+
+    public bool Matches(SavedRun run) =>
+        EntityId == run.EntityId && ComponentId == run.ComponentId && TargetKey == run.TargetKey;
+
+    /// <summary>Releases the game goal (it unsubscribes from game events).</summary>
+    public void EndRun()
+    {
+        _goal?.Reset();
+        _goal = null;
+        _condition = null;
+        _masteryBonus = null;
+        _masteryTasks = null;
+    }
+
+    public bool IsConditionMet() => Kind switch
+    {
+        StopKind.Actions => ActionsDone >= (int)Amount,
+        StopKind.Minutes => ElapsedMs >= Amount * 60_000.0,
+        StopKind.Level => Experience is { } xp && xp.Level >= (int)Amount,
+        StopKind.GameOption => _goal?.IsComplete == true || _condition?.IsMet == true,
+        StopKind.MasteryUnlock => _masteryBonus?.Requirements.AreMet == true,
+        StopKind.MasteryTasks => _masteryTasks != null && _masteryTasks.All(t => t.IsComplete),
+        StopKind.MasteryTask => _masteryTasks != null && _masteryTasks.Any(t => t.IsComplete),
+        _ => false,
+    };
+
+    public string ConditionText(bool active)
+    {
+        switch (Kind)
+        {
+            case StopKind.Actions:
+                return active ? $"{ActionsDone:N0}/{(int)Amount:N0} actions" : $"{(int)Amount:N0} actions";
+            case StopKind.Minutes:
+                return active ? $"{ElapsedMs / 60_000.0:0.0}/{Amount:0.#} min" : $"{Amount:0.#} min";
+            case StopKind.Level:
+                var lvl = Experience?.Level;
+                return lvl is { } l ? $"to level {(int)Amount} (now {l})" : $"to level {(int)Amount}";
+            case StopKind.GameOption:
+                string label = StopLabel ?? OptionType ?? "stop condition";
+                if (!active) return label;
+                if (_goal != null) return $"{label}  ({_goal.CurrentProgress:N0}/{_goal.MaxProgress:N0})";
+                if (_condition != null) return $"{label}  ({Math.Clamp(_condition.ProgressPercent, 0, 1):P0})";
+                return label;
+            case StopKind.MasteryUnlock:
+                return active && _masteryBonus != null
+                    ? $"until {UnlockText(_masteryBonus)}"
+                    : "until next mastery unlock";
+            case StopKind.MasteryTasks:
+                return active && _masteryTasks != null
+                    ? $"recipe mastery tasks ({_masteryTasks.Count(t => t.IsComplete)}/{_masteryTasks.Count})"
+                    : "until recipe mastery tasks are done";
+            case StopKind.MasteryTask:
+                return active && _masteryTasks != null
+                    ? $"until next mastery task ({_masteryTasks.Count} unfinished)"
+                    : "until next mastery task";
+            default:
+                return "until it stops";
+        }
+    }
+
+    private string UnlockText(GamesByMalcs.Melvor2.Components.MasteryGuild.MasteryGuildBonus bonus)
+        => Component != null && MasteryStops.Guild(Component) is { } guild
+            ? MasteryStops.UnlockLabel(guild, bonus)
+            : bonus.DisplayName.Text;
+
+    public SavedEntry ToSaved() => new()
+    {
+        EntityId = EntityId, ComponentId = ComponentId, TargetKey = TargetKey,
+        Label = Label, Kind = Kind, Amount = Amount,
+        OptionType = OptionType, ItemId = ItemId, StopLabel = StopLabel,
+    };
+}
+
+/// <summary>What the user picked in the panel's "Stop Condition" area.</summary>
+public sealed record StopChoice(StopKind Kind, double Amount, string? OptionType, string? ItemId, string? Label);
