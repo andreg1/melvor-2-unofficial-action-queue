@@ -17,6 +17,8 @@ internal static class GameStyle
     private const string InnerPath = "res://Assets/UI/StyleBoxes/panel_inner_1_8x.tres";
     private const string RowPath = "res://Assets/Styles/Panel/mastery_guild_task_default_panel.tres";
     private const string DropdownPath = "res://Assets/UI/StyleBoxes/dropdown_panel_normal.tres";
+    private const string TooltipPath = "res://Assets/UI/StyleBoxes/tooltip_textured_dark_thin.tres";
+    private const string DividerTexture = "res://Assets/UI/Textures/Combat/TEX_Combat_Divider_1.png";
     private const string BannerTexture = "res://Assets/UI/Textures/Crafting/TEX_Crafting_0.png";
 
     // Theme type variations defined in the game's default theme.
@@ -93,6 +95,12 @@ internal static class GameStyle
 
     /// <summary>Dark, gold-edged box the game uses for dropdowns (text boxes and lists here).</summary>
     public static StyleBox? Dropdown(float h = 8, float v = 4) => Copy(DropdownPath, h, v);
+
+    /// <summary>The dark, chipped-edge box the game's own text tooltips use.</summary>
+    public static StyleBox? Tooltip() => Copy(TooltipPath, 16, 12);
+
+    /// <summary>The thin divider line the game draws under tooltip headers.</summary>
+    public static Texture2D? Divider => Load<Texture2D>(DividerTexture);
 
     /// <summary>The parchment banner image itself (460x104), drawn whole rather than nine-sliced.</summary>
     public static Texture2D? BannerImage => Load<Texture2D>(BannerTexture);

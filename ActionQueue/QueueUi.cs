@@ -70,9 +70,17 @@ public sealed class QueueUi
     private readonly List<Control> _fullOnly = new();
 
     private readonly List<(Label condition, Label marker, PanelContainer bg, Label eta)> _rowWidgets = new();
-    private readonly List<string> _rowTips = new();
+    private readonly List<(string Title, string Body)> _rowTips = new();
     private readonly PanelContainer _tip;
+    private readonly Label _tipTitle;
     private readonly RichTextLabel _tipLabel;
+
+    // The game's tooltip text colours (cream body, gold highlights).
+    private const string TipText = "#E9DFC1";
+    private const string TipGold = "#FFD16D";
+    private const string TipDim = "#A89F86";
+    private const string TipGreen = "#9BD67A";
+    private const string TipRed = "#F27366";
     private readonly List<bool> _rowCurrent = new();
     private readonly List<bool> _rowStyled = new();
     private int _seenRevision = -1;
@@ -125,15 +133,30 @@ public sealed class QueueUi
         // Hover info box for rows (Godot tooltips don't show reliably in the game, so we draw our own).
         _tip = new PanelContainer { TopLevel = true, Visible = false, ZIndex = 20, MouseFilter = Control.MouseFilterEnum.Ignore };
         GameStyle.UseTheme(_tip);
-        _tip.AddThemeStyleboxOverride("panel", GameStyle.Dropdown(12, 8) ?? MakeBox(new Color(0.08f, 0.09f, 0.11f, 0.97f), 4, 8));
+        _tip.AddThemeStyleboxOverride("panel", GameStyle.Tooltip() ?? GameStyle.Dropdown(12, 8)
+            ?? MakeBox(new Color(0.08f, 0.09f, 0.11f, 0.97f), 4, 8));
+        var tipBox = new VBoxContainer { MouseFilter = Control.MouseFilterEnum.Ignore };
+        tipBox.AddThemeConstantOverride("separation", 6);
+        _tip.AddChild(tipBox);
+        // Header like the game's tooltips: bold gold title over a thin divider.
+        _tipTitle = new Label { MouseFilter = Control.MouseFilterEnum.Ignore };
+        _tipTitle.AddThemeColorOverride("font_color", new Color(TipGold));
+        _tipTitle.AddThemeFontSizeOverride("font_size", 16);
+        if (GameStyle.BoldFont is { } titleFont) _tipTitle.AddThemeFontOverride("font", titleFont);
+        tipBox.AddChild(_tipTitle);
+        if (GameStyle.Divider is { } divider)
+            tipBox.AddChild(new TextureRect { Texture = divider, ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize,
+                StretchMode = TextureRect.StretchModeEnum.Scale, CustomMinimumSize = new Vector2(0, 2), MouseFilter = Control.MouseFilterEnum.Ignore });
         // Rich text: the game's task descriptions are BBCode with item icons.
         _tipLabel = new RichTextLabel { MouseFilter = Control.MouseFilterEnum.Ignore, BbcodeEnabled = true, FitContent = true,
             AutowrapMode = TextServer.AutowrapMode.Off, ScrollActive = false };
         foreach (var size in new[] { "normal_font_size", "bold_font_size", "italics_font_size", "bold_italics_font_size" })
             _tipLabel.AddThemeFontSizeOverride(size, 14);
-        _tipLabel.AddThemeConstantOverride("table_h_separation", 14);
-        _tipLabel.AddThemeConstantOverride("table_v_separation", 3);
-        _tip.AddChild(_tipLabel);
+        if (GameStyle.BoldFont is { } bodyFont) _tipLabel.AddThemeFontOverride("normal_font", bodyFont);
+        _tipLabel.AddThemeColorOverride("default_color", new Color(TipText));
+        _tipLabel.AddThemeConstantOverride("table_h_separation", 16);
+        _tipLabel.AddThemeConstantOverride("table_v_separation", 4);
+        tipBox.AddChild(_tipLabel);
         Layer.AddChild(_tip);
 
         var root = new VBoxContainer();
@@ -530,6 +553,20 @@ public sealed class QueueUi
     public void Update()
     {
         if (!Layer.IsInsideTree()) return;
+        // Only show the queue once a save is loaded (not on the title or character select screens).
+        bool inGame = _manager.IsBound;
+        if (Layer.Visible != inGame)
+        {
+            Layer.Visible = inGame;
+            if (!inGame)
+            {
+                _skill.Close(revert: true);
+                _target.Close(revert: true);
+                _tip.Visible = false;
+            }
+            _seenRevision = -1;
+        }
+        if (!inGame) return;
         UpdateHover();
         var screen = Layer.GetViewport().GetVisibleRect().Size;
 
@@ -625,8 +662,10 @@ public sealed class QueueUi
             etaLabel.Text = r.Eta is { Kind: not EtaKind.Unknown } eta ? eta.Short() : r.Eta != null ? "?" : "";
             bool limited = r.Eta is { Limited: true };
             etaLabel.AddThemeColorOverride("font_color", limited ? ErrorColor : r.Current ? Accent : Muted);
-            string tip = r.Tasks ?? "";
-            if (limited) tip = "[color=#f27366]Not enough materials for the full amount: it will stop early, after about this long.[/color]" + (tip.Length > 0 ? "\n\n" + tip : "");
+            string warning = $"[color={TipRed}]Not enough materials for the full amount: it will stop early, after about this long.[/color]";
+            var tip = r.Tasks != null
+                ? ("Mastery Tasks for this Recipe", limited ? warning + "\n\n" + r.Tasks : r.Tasks)
+                : limited ? ("Not Enough Materials", warning) : ("", "");
             if (i < _rowTips.Count) _rowTips[i] = tip;
             cond.AddThemeColorOverride("font_color", r.Current ? Accent : r.Error != null || !r.Resolved ? ErrorColor : Muted);
             marker.Text = r.Current ? ">" : $"{i + 1}.";
@@ -644,7 +683,7 @@ public sealed class QueueUi
     /// <summary>Shows the hovered row's info (material warning, per-task estimates) next to the mouse.</summary>
     private void UpdateHover()
     {
-        string? text = null;
+        (string Title, string Body)? text = null;
         if (_panel.Visible && !_settings.Minimized && _tip.IsInsideTree())
         {
             var mouse = _panel.GetGlobalMousePosition();
@@ -653,7 +692,7 @@ public sealed class QueueUi
             for (int i = 0; inList && i < _rowWidgets.Count && i < _rowTips.Count; i++)
             {
                 var bg = _rowWidgets[i].bg;
-                if (bg.IsVisibleInTree() && bg.GetGlobalRect().HasPoint(mouse) && _rowTips[i].Length > 0)
+                if (bg.IsVisibleInTree() && bg.GetGlobalRect().HasPoint(mouse) && _rowTips[i].Body.Length > 0)
                 {
                     text = _rowTips[i];
                     break;
@@ -661,7 +700,14 @@ public sealed class QueueUi
             }
             if (text != null)
             {
-                if (_tipLabel.Text != text) { _tipLabel.Text = text; _tipLabel.ResetSize(); _tip.ResetSize(); }
+                var (title, body) = text.Value;
+                if (_tipLabel.Text != body || _tipTitle.Text != title)
+                {
+                    _tipTitle.Text = title;
+                    _tipLabel.Text = body;
+                    _tipLabel.ResetSize();
+                    _tip.ResetSize();
+                }
                 // Size the box to the text's natural width (measured once laid out).
                 float w = Math.Min(_tipLabel.GetContentWidth(), 1000);
                 if (w > 0 && Math.Abs(_tipLabel.CustomMinimumSize.X - w) > 1)
@@ -685,12 +731,12 @@ public sealed class QueueUi
     /// <summary>Mastery tasks as a 3-column table: the game's description (with icons), % done, estimate.</summary>
     private static string TasksBbcode(List<TaskLine> tasks)
     {
-        var sb = new System.Text.StringBuilder("[b]Mastery tasks for this recipe[/b]\n[table=3]");
+        var sb = new System.Text.StringBuilder("[table=3]");
         foreach (var t in tasks)
         {
-            string eta = t.Eta.StartsWith("done") ? $"[color=#8fd18f]{t.Eta}[/color]"
-                : t.OutOfMaterials ? $"[color=#f27366]{t.Eta}[/color]" : $"[color=#f2bf4d]{t.Eta}[/color]";
-            sb.Append($"[cell]{t.Bbcode}[/cell][cell][color=#b3b8c7]{t.Progress}[/color][/cell][cell]{eta}[/cell]");
+            string eta = t.Eta.StartsWith("done") ? $"[color={TipGreen}]{t.Eta}[/color]"
+                : t.OutOfMaterials ? $"[color={TipRed}]{t.Eta}[/color]" : $"[color={TipGold}]{t.Eta}[/color]";
+            sb.Append($"[cell]{t.Bbcode}[/cell][cell][right][color={TipDim}]{t.Progress}[/color][/right][/cell][cell]{eta}[/cell]");
         }
         return sb.Append("[/table]").ToString();
     }
@@ -808,7 +854,7 @@ public sealed class QueueUi
 
             _rows.AddChild(bg);
             _rowWidgets.Add((cond, marker, bg, etaLabel));
-            _rowTips.Add("");
+            _rowTips.Add(("", ""));
             _rowCurrent.Add(false);
             _rowStyled.Add(false);
         }
