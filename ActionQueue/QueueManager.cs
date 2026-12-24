@@ -32,7 +32,11 @@ public sealed class QueueManager
     private EventChannel<ActionPerformedEventArgs>? _actionPerformed;
     private string? _savePath;
     private volatile bool _saveRequested;
-    private readonly object _writeLock = new();
+    /// <summary>
+    /// Where the next tick should start when there is no current entry (after Start resumes a paused
+    /// queue, or the current entry was removed); -1 means "after CurrentIndex".
+    /// </summary>
+    private int _startAt = -1;
 
     /// <summary>Run snapshot taken at the game's last save; written with the queue file.</summary>
     private SavedRun? _lastRun;
@@ -106,7 +110,7 @@ public sealed class QueueManager
             _game = null;
             foreach (var e in _entries) e.EndRun();
             _entries.Clear();
-            CurrentIndex = -1;
+            CurrentIndex = -1; _startAt = -1;
             Running = false;
             _lastRun = null;
             _resumePending = false;
@@ -205,8 +209,12 @@ public sealed class QueueManager
                 Status = $"Running {CurrentIndex + 1}/{_entries.Count}: {keep.Label}";
             else
             {
+                // Carry on from the entry the queue was on when it paused (it is re-checked, so an
+                // entry whose goal was already reached is skipped); a fresh or finished queue starts at the top.
+                int resumeAt = _startAt >= 0 ? _startAt : CurrentIndex >= 0 ? CurrentIndex : 0;
                 Current?.EndRun();
                 CurrentIndex = -1;
+                _startAt = resumeAt;
             }
             Touch();
         }
@@ -245,14 +253,16 @@ public sealed class QueueManager
             var wasCurrent = index == CurrentIndex;
             _entries.RemoveAt(index);
             if (index < CurrentIndex) CurrentIndex--;
-            else if (wasCurrent)
+            if (_startAt > index) _startAt--;
+            if (wasCurrent)
             {
                 if (Running && removed.IsRunning)
                     removed.Component!.TryStop(force: true);
-                // Point just before the removed slot so the next tick starts whatever took its place.
-                CurrentIndex = Running ? index - 1 : -1;
+                // No current entry; the next tick (or Start) begins with whatever took its place.
+                CurrentIndex = -1;
+                _startAt = index;
             }
-            if (_entries.Count == 0) { Running = false; CurrentIndex = -1; Status = "Queue is empty."; }
+            if (_entries.Count == 0) { Running = false; CurrentIndex = -1; _startAt = -1; Status = "Queue is empty."; }
             Changed();
         }
     }
@@ -266,6 +276,8 @@ public sealed class QueueManager
             (_entries[index], _entries[to]) = (_entries[to], _entries[index]);
             if (CurrentIndex == index) CurrentIndex = to;
             else if (CurrentIndex == to) CurrentIndex = index;
+            if (_startAt == index) _startAt = to;
+            else if (_startAt == to) _startAt = index;
             Changed();
         }
     }
@@ -276,7 +288,7 @@ public sealed class QueueManager
         {
             foreach (var e in _entries) e.EndRun();
             _entries.Clear();
-            CurrentIndex = -1;
+            CurrentIndex = -1; _startAt = -1;
             Running = false;
             Status = "Queue cleared.";
             Changed();
@@ -307,7 +319,7 @@ public sealed class QueueManager
             _savePath = null;
             _entries.Clear();
             Loop = false;
-            CurrentIndex = -1;
+            CurrentIndex = -1; _startAt = -1;
             Running = false;
             Touch();
         }
@@ -325,7 +337,7 @@ public sealed class QueueManager
             _savePath = s.path;
             _stash = null;
             _saveRequested = false;
-            CurrentIndex = -1;
+            CurrentIndex = -1; _startAt = -1;
             Running = false;
             Status = "Ready.";
             Touch();
@@ -367,12 +379,13 @@ public sealed class QueueManager
 
             // Either nothing has started yet, or the current entry ended (condition met, out of
             // materials, stopped by the player...). Move on.
-            StartFrom(CurrentIndex + 1);
+            StartFrom(_startAt >= 0 ? _startAt : CurrentIndex + 1);
         }
     }
 
     private void StartFrom(int index)
     {
+        _startAt = -1;
         Current?.EndRun();
         int count = _entries.Count;
         if (count == 0) { Finish("Queue is empty."); return; }
@@ -403,7 +416,7 @@ public sealed class QueueManager
     {
         Current?.EndRun();
         Running = false;
-        CurrentIndex = -1;
+        CurrentIndex = -1; _startAt = -1;
         Status = status;
         Touch();
     }
@@ -614,8 +627,9 @@ public sealed class QueueManager
     private SavedRun? LoadFromDisk()
     {
         _entries.Clear();
-        CurrentIndex = -1;
+        CurrentIndex = -1; _startAt = -1;
         Running = false;
+        Loop = false; // per character; never inherit the previous character's setting
         _lastRun = null;
         _resumePending = false;
         if (_savePath == null || !File.Exists(_savePath)) return null;
@@ -639,7 +653,12 @@ public sealed class QueueManager
         }
         catch (Exception e)
         {
-            ModEntry.LogError($"Could not read {_savePath}: {e.Message}");
+            // Keep the unreadable file for the player instead of overwriting it with an empty queue.
+            string kept = $"{_savePath}.unreadable-{DateTime.Now:yyyyMMdd-HHmmss}";
+            try { File.Move(_savePath, kept); } catch (Exception moveError) { kept = $"(couldn't move it: {moveError.Message})"; }
+            ModEntry.LogError($"Could not read {_savePath}: {e.Message}. Kept it as {kept}; starting with an empty queue.");
+            _entries.Clear();
+            Loop = false;
             return null;
         }
     }
@@ -648,27 +667,27 @@ public sealed class QueueManager
     public void FlushSave()
     {
         if (!_saveRequested) return;
-        string json;
-        string? path;
+        // Snapshot and write under the same lock, so two callers (UI frame, game save) can never
+        // write an older snapshot over a newer one. The file is tiny, so holding it is cheap.
         lock (Sync)
         {
-            path = _savePath;
-            if (path == null) return;
+            string? path = _savePath;
+            if (path == null || !_saveRequested) return;
             _saveRequested = false;
-            // Progress is only ever written as of the last game save, so it matches the game's state on load.
-            json = JsonSerializer.Serialize(new SavedQueue { Loop = Loop, Entries = _entries.Select(e => e.ToSaved()).ToList(), Run = _lastRun }, s_json);
-        }
-        try
-        {
-            lock (_writeLock)
+            try
             {
+                // Progress is only ever written as of the last game save, so it matches the game's state on load.
+                string json = JsonSerializer.Serialize(new SavedQueue { Loop = Loop, Entries = _entries.Select(e => e.ToSaved()).ToList(), Run = _lastRun }, s_json);
                 Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-                File.WriteAllText(path, json);
+                // Write a temp file and swap it in: a crash mid-write can't leave a truncated queue file.
+                string temp = path + ".tmp";
+                File.WriteAllText(temp, json);
+                File.Move(temp, path, overwrite: true);
             }
-        }
-        catch (Exception e)
-        {
-            ModEntry.LogError($"Could not write {path}: {e.Message}");
+            catch (Exception e)
+            {
+                ModEntry.LogError($"Could not write {path}: {e.Message}");
+            }
         }
     }
 }
