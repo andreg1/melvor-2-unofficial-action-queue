@@ -101,6 +101,23 @@ public sealed class QueueEntry
     private GamesByMalcs.Melvor2.Components.MasteryGuild.MasteryGuildBonus? _masteryBonus;
     private List<GamesByMalcs.Melvor2.Components.MasteryGuild.ActiveMasteryGuildTask>? _masteryTasks;
 
+    // Estimation (see Estimator): where the current run started, and the stop option used to read items.
+    internal int BaseActions;
+    internal double BaseElapsedMs;
+    /// <summary>ElapsedMs when the last action completed (so speed isn't skewed by a half-done action).</summary>
+    internal double ElapsedAtLastAction;
+    internal double? BaseProgress;
+    internal GamesByMalcs.Melvor2.Components.ActionUntilX.IStopOption? EstimateOption;
+    private bool _runActive;
+    internal IActiveGoal? Goal => _goal;
+    /// <summary>Mastery tasks this entry tracks (while running).</summary>
+    internal List<GamesByMalcs.Melvor2.Components.MasteryGuild.ActiveMasteryGuildTask>? MasteryTaskList => _masteryTasks;
+    /// <summary>Recipe tasks looked up for estimating an entry that isn't running (cached).</summary>
+    internal List<GamesByMalcs.Melvor2.Components.MasteryGuild.ActiveMasteryGuildTask>? EstimateTasks;
+    internal long EstimateTasksAt;
+    /// <summary>Each tracked task's progress when the run started (for measuring its speed).</summary>
+    internal Dictionary<object, double>? TaskBase;
+
     public bool IsResolved => Component != null && Adapter != null && Target != null;
 
     public bool IsRunning => IsResolved && Adapters.IsRunning(Adapter!, Component!, Target!);
@@ -112,6 +129,17 @@ public sealed class QueueEntry
     /// run (goal already reached, option no longer available), otherwise null.
     /// </summary>
     public string? BeginRun()
+    {
+        string? error = BeginRunCore();
+        if (error == null)
+        {
+            _runActive = true;
+            try { Estimator.Baseline(this); } catch (Exception) { /* estimates are best effort */ }
+        }
+        return error;
+    }
+
+    private string? BeginRunCore()
     {
         EndRun();
         ActionsDone = 0;
@@ -138,6 +166,7 @@ public sealed class QueueEntry
                 if (option == null) return "stop condition not available for this recipe";
                 if (!StopOptions.Apply(option, Amount, ItemId)) return "stop condition item not available";
                 if (!option.IsConfigurationValid) return "goal already reached";
+                EstimateOption = option;
                 if (option.IsCondition)
                 {
                     _condition = option.CreateCondition();
@@ -163,6 +192,7 @@ public sealed class QueueEntry
         ElapsedMs = run.ElapsedMs;
         if (_goal != null && run.GoalProgress is { } p && p > 0)
             _goal.SetCurrentProgress(Math.Min(p, _goal.MaxProgress));
+        try { Estimator.Baseline(this); } catch (Exception) { /* estimates are best effort */ }
     }
 
     public bool Matches(SavedRun run) =>
@@ -171,6 +201,11 @@ public sealed class QueueEntry
     /// <summary>Releases the game goal (it unsubscribes from game events).</summary>
     public void EndRun()
     {
+        if (_runActive)
+        {
+            _runActive = false;
+            try { Estimator.Learn(this); } catch (Exception) { /* estimates are best effort */ }
+        }
         _goal?.Reset();
         _goal = null;
         _condition = null;

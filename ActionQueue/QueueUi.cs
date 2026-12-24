@@ -31,9 +31,10 @@ public sealed class QueueUi
     /// <summary>One line of the "Stop Condition" dropdown.</summary>
     private sealed record StopEntry(string Key, string Label, StopKind Kind, GamesByMalcs.Melvor2.Components.ActionUntilX.IStopOption? Option);
 
-    private readonly record struct RowView(string Label, string Condition, string? Error, bool Resolved, bool Current, Texture2D? Icon);
+    private readonly record struct RowView(string Label, string Condition, string? Error, bool Resolved, bool Current, Texture2D? Icon, Eta? Eta, string? Tasks);
 
     private static readonly Color Accent = new(0.95f, 0.75f, 0.30f);
+    private const int PanelWidth = 580;
     private static readonly Color Muted = new(0.70f, 0.72f, 0.78f);
     private static readonly Color ErrorColor = new(0.95f, 0.45f, 0.40f);
 
@@ -65,13 +66,26 @@ public sealed class QueueUi
     private readonly Button _clear;
     private readonly Button _minimize;
     private readonly Label _mini;
+    private readonly Label _eta;
     private readonly List<Control> _fullOnly = new();
 
-    private readonly List<(Label condition, Label marker, PanelContainer bg)> _rowWidgets = new();
+    private readonly List<(Label condition, Label marker, PanelContainer bg, Label eta)> _rowWidgets = new();
+    private readonly List<string> _rowTips = new();
+    private readonly PanelContainer _tip;
+    private readonly RichTextLabel _tipLabel;
     private readonly List<bool> _rowCurrent = new();
     private readonly List<bool> _rowStyled = new();
     private int _seenRevision = -1;
     private string _rowsSignature = "";
+    private (Eta eta, List<TaskLine> tasks)?[]? _estimates;
+    private string _estimateKey = "";
+    private long _estimatedAt;
+
+    /// <summary>
+    /// Smoothed estimates per entry: the running entry counts down to a finish time, the others keep
+    /// their duration; either only moves when a new estimate differs by more than a minute or 3%.
+    /// </summary>
+    private readonly Dictionary<QueueEntry, (double value, bool finishTime, bool limited)> _etaShown = new(ReferenceEqualityComparer.Instance);
     private bool _positioned;
     private string? _flashMessage;
     private ulong _flashUntil;
@@ -103,10 +117,24 @@ public sealed class QueueUi
         Layer.AddChild(_toggle);
 
         // ---------------------------------------------------------------- panel
-        _panel = new PanelContainer { Visible = false, CustomMinimumSize = new Vector2(480, 0) };
+        _panel = new PanelContainer { Visible = false, CustomMinimumSize = new Vector2(PanelWidth, 0) };
         GameStyle.UseTheme(_panel);
         _panel.AddThemeStyleboxOverride("panel", GameStyle.Frame() ?? MakeBox(new Color(0.10f, 0.11f, 0.14f, 0.97f), 8, 12));
         Layer.AddChild(_panel);
+
+        // Hover info box for rows (Godot tooltips don't show reliably in the game, so we draw our own).
+        _tip = new PanelContainer { TopLevel = true, Visible = false, ZIndex = 20, MouseFilter = Control.MouseFilterEnum.Ignore };
+        GameStyle.UseTheme(_tip);
+        _tip.AddThemeStyleboxOverride("panel", GameStyle.Dropdown(12, 8) ?? MakeBox(new Color(0.08f, 0.09f, 0.11f, 0.97f), 4, 8));
+        // Rich text: the game's task descriptions are BBCode with item icons.
+        _tipLabel = new RichTextLabel { MouseFilter = Control.MouseFilterEnum.Ignore, BbcodeEnabled = true, FitContent = true,
+            AutowrapMode = TextServer.AutowrapMode.Off, ScrollActive = false };
+        foreach (var size in new[] { "normal_font_size", "bold_font_size", "italics_font_size", "bold_italics_font_size" })
+            _tipLabel.AddThemeFontSizeOverride(size, 14);
+        _tipLabel.AddThemeConstantOverride("table_h_separation", 14);
+        _tipLabel.AddThemeConstantOverride("table_v_separation", 3);
+        _tip.AddChild(_tipLabel);
+        Layer.AddChild(_tip);
 
         var root = new VBoxContainer();
         root.AddThemeConstantOverride("separation", 8);
@@ -160,9 +188,16 @@ public sealed class QueueUi
         header.AddChild(close);
         root.AddChild(header);
 
-        _status = new Label { AutowrapMode = TextServer.AutowrapMode.WordSmart, CustomMinimumSize = new Vector2(440, 0) };
+        _status = new Label { AutowrapMode = TextServer.AutowrapMode.WordSmart, CustomMinimumSize = new Vector2(PanelWidth - 40, 0) };
         _status.AddThemeColorOverride("font_color", Muted);
         root.AddChild(_status);
+
+        // Estimated time for the rest of the queue (shown in both full and minimized views).
+        _eta = new Label { AutowrapMode = TextServer.AutowrapMode.WordSmart, Visible = false,
+            TooltipText = "Estimated from each recipe's action time and your current items. The running entry uses its measured speed;\nentries that ran before use what was measured then. Later entries assume today's inventory." };
+        _eta.MouseFilter = Control.MouseFilterEnum.Pass;
+        _eta.AddThemeColorOverride("font_color", Muted);
+        root.AddChild(_eta);
 
         // Minimized view: the current entry's stop condition / progress on one line.
         _mini = new Label { ClipText = true, Visible = false };
@@ -217,7 +252,7 @@ public sealed class QueueUi
         _fullOnly.Add(addRow);
 
         // list
-        var scroll = new ScrollContainer { CustomMinimumSize = new Vector2(0, 260), HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled };
+        var scroll = new ScrollContainer { CustomMinimumSize = new Vector2(0, 360), HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled };
         _rows = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
         _rows.AddThemeConstantOverride("separation", 4);
         scroll.AddChild(_rows);
@@ -281,8 +316,8 @@ public sealed class QueueUi
         foreach (var c in _fullOnly) c.Visible = !min;
         _minimize.Text = min ? "+" : "–";
         _minimize.TooltipText = min ? "Expand" : "Minimize";
-        _panel.CustomMinimumSize = new Vector2(min ? 340 : 480, 0);
-        _status.CustomMinimumSize = new Vector2(min ? 300 : 440, 0);
+        _panel.CustomMinimumSize = new Vector2(min ? 360 : PanelWidth, 0);
+        _status.CustomMinimumSize = new Vector2(min ? 320 : PanelWidth - 40, 0);
         // Shrink to fit once the hidden parts are gone.
         Callable.From(() => _panel.ResetSize()).CallDeferred();
     }
@@ -495,6 +530,7 @@ public sealed class QueueUi
     public void Update()
     {
         if (!Layer.IsInsideTree()) return;
+        UpdateHover();
         var screen = Layer.GetViewport().GetVisibleRect().Size;
 
         if (!_positioned && screen.X > 0)
@@ -517,7 +553,7 @@ public sealed class QueueUi
         List<RowView> rows;
         bool running, loop, bound;
         string status;
-        int current, count;
+        int current, count, next;
         lock (_manager.Sync)
         {
             running = _manager.Running;
@@ -526,13 +562,34 @@ public sealed class QueueUi
             status = _manager.Status;
             current = _manager.CurrentIndex;
             count = _manager.Entries.Count;
+            next = _manager.NextIndex;
             rows = new List<RowView>(count);
+            // Estimated in queue order, so each entry sees what earlier entries make and use.
+            // Entries before the queue's position are done for this pass: no estimate.
+            // Recomputed at most once a second (reflection over game data), or when the queue's shape changes.
+            string estimateKey = $"{count}|{next}|{current}|{running}|{_rowsSignature}";
+            long nowMs = System.Environment.TickCount64;
+            if (_estimates == null || estimateKey != _estimateKey || nowMs - _estimatedAt > 1000)
+            {
+                _estimates = Estimator.ForQueue(_manager.Entries, next, current, running);
+                _estimateKey = estimateKey;
+                _estimatedAt = nowMs;
+            }
+            var estimates = _estimates;
             for (int i = 0; i < count; i++)
             {
                 var e = _manager.Entries[i];
                 _manager.RefreshPresentation(e);
                 bool isCurrent = running && i == current;
-                rows.Add(new RowView(e.Label, e.ConditionText(isCurrent), e.LastError, e.IsResolved, isCurrent, e.Icon));
+                Eta? eta = estimates[i] is { } est ? Steady(e, est.eta, isCurrent) : null;
+                var tasks = estimates[i]?.tasks;
+                string? tasksText = tasks is { Count: > 0 } ? TasksBbcode(tasks) : null;
+                rows.Add(new RowView(e.Label, e.ConditionText(isCurrent), e.LastError, e.IsResolved, isCurrent, e.Icon, eta, tasksText));
+            }
+            if (_etaShown.Count > count)
+            {
+                var live = new HashSet<QueueEntry>(_manager.Entries, ReferenceEqualityComparer.Instance);
+                foreach (var gone in _etaShown.Keys.Where(k => !live.Contains(k)).ToList()) _etaShown.Remove(gone);
             }
         }
 
@@ -548,7 +605,9 @@ public sealed class QueueUi
         _loop.SetPressedNoSignal(loop);
         bool showMini = _settings.Minimized && running && current >= 0 && current < rows.Count;
         _mini.Visible = showMini;
-        if (showMini) _mini.Text = rows[current].Condition;
+        if (showMini) _mini.Text = WithEta(rows[current].Condition, rows[current].Eta);
+        _eta.Text = TotalText(rows, next, running, loop);
+        _eta.Visible = count > 0 && _eta.Text.Length > 0;
 
         if (!_panel.Visible) return;
 
@@ -560,9 +619,15 @@ public sealed class QueueUi
         }
         for (int i = 0; i < rows.Count && i < _rowWidgets.Count; i++)
         {
-            var (cond, marker, bg) = _rowWidgets[i];
+            var (cond, marker, bg, etaLabel) = _rowWidgets[i];
             var r = rows[i];
             cond.Text = r.Error != null && !r.Current ? $"{r.Condition}  ·  last try: {r.Error}" : r.Condition;
+            etaLabel.Text = r.Eta is { Kind: not EtaKind.Unknown } eta ? eta.Short() : r.Eta != null ? "?" : "";
+            bool limited = r.Eta is { Limited: true };
+            etaLabel.AddThemeColorOverride("font_color", limited ? ErrorColor : r.Current ? Accent : Muted);
+            string tip = r.Tasks ?? "";
+            if (limited) tip = "[color=#f27366]Not enough materials for the full amount: it will stop early, after about this long.[/color]" + (tip.Length > 0 ? "\n\n" + tip : "");
+            if (i < _rowTips.Count) _rowTips[i] = tip;
             cond.AddThemeColorOverride("font_color", r.Current ? Accent : r.Error != null || !r.Resolved ? ErrorColor : Muted);
             marker.Text = r.Current ? ">" : $"{i + 1}.";
             marker.AddThemeColorOverride("font_color", r.Current ? Accent : Muted);
@@ -576,6 +641,113 @@ public sealed class QueueUi
         }
     }
 
+    /// <summary>Shows the hovered row's info (material warning, per-task estimates) next to the mouse.</summary>
+    private void UpdateHover()
+    {
+        string? text = null;
+        if (_panel.Visible && !_settings.Minimized && _tip.IsInsideTree())
+        {
+            var mouse = _panel.GetGlobalMousePosition();
+            // Only inside the list's visible area (rows scrolled out of view still have rects).
+            bool inList = _rows.GetParent() is Control scroll && scroll.GetGlobalRect().HasPoint(mouse);
+            for (int i = 0; inList && i < _rowWidgets.Count && i < _rowTips.Count; i++)
+            {
+                var bg = _rowWidgets[i].bg;
+                if (bg.IsVisibleInTree() && bg.GetGlobalRect().HasPoint(mouse) && _rowTips[i].Length > 0)
+                {
+                    text = _rowTips[i];
+                    break;
+                }
+            }
+            if (text != null)
+            {
+                if (_tipLabel.Text != text) { _tipLabel.Text = text; _tipLabel.ResetSize(); _tip.ResetSize(); }
+                // Size the box to the text's natural width (measured once laid out).
+                float w = Math.Min(_tipLabel.GetContentWidth(), 1000);
+                if (w > 0 && Math.Abs(_tipLabel.CustomMinimumSize.X - w) > 1)
+                {
+                    _tipLabel.CustomMinimumSize = new Vector2(w, 0);
+                    _tip.ResetSize();
+                }
+                var screen = _tip.GetViewportRect().Size;
+                var size = _tip.GetCombinedMinimumSize();
+                var pos = mouse + new Vector2(18, 18);
+                if (pos.X + size.X > screen.X) pos.X = Math.Max(0, mouse.X - size.X - 8);
+                if (pos.Y + size.Y > screen.Y) pos.Y = Math.Max(0, mouse.Y - size.Y - 8);
+                _tip.Position = pos;
+                if (!_tip.Visible) { _tip.Visible = true; _tip.MoveToFront(); }
+                return;
+            }
+        }
+        if (_tip.Visible) _tip.Visible = false;
+    }
+
+    /// <summary>Mastery tasks as a 3-column table: the game's description (with icons), % done, estimate.</summary>
+    private static string TasksBbcode(List<TaskLine> tasks)
+    {
+        var sb = new System.Text.StringBuilder("[b]Mastery tasks for this recipe[/b]\n[table=3]");
+        foreach (var t in tasks)
+        {
+            string eta = t.Eta.StartsWith("done") ? $"[color=#8fd18f]{t.Eta}[/color]"
+                : t.OutOfMaterials ? $"[color=#f27366]{t.Eta}[/color]" : $"[color=#f2bf4d]{t.Eta}[/color]";
+            sb.Append($"[cell]{t.Bbcode}[/cell][cell][color=#b3b8c7]{t.Progress}[/color][/cell][cell]{eta}[/cell]");
+        }
+        return sb.Append("[/table]").ToString();
+    }
+
+    private Eta Steady(QueueEntry e, Eta eta, bool isCurrent)
+    {
+        if (eta.Kind != EtaKind.Known) { _etaShown.Remove(e); return eta; }
+        double now = Time.GetTicksMsec();
+        double candidate = isCurrent ? now + eta.Ms : eta.Ms;
+        if (!_etaShown.TryGetValue(e, out var shown) || shown.finishTime != isCurrent || shown.limited != eta.Limited
+            || Math.Abs(shown.value - candidate) > Math.Max(60_000, eta.Ms * 0.03))
+        {
+            shown = (candidate, isCurrent, eta.Limited);
+            _etaShown[e] = shown;
+        }
+        return Eta.Of(isCurrent ? shown.value - now : shown.value, eta.Limited);
+    }
+
+    private static string WithEta(string condition, Eta? eta)
+        => eta is { Kind: not EtaKind.Unknown } e ? $"{condition}  ·  {e.Short()}" : condition;
+
+    /// <summary>"Time left: ~2h 14m · done around 18:40", with caveats for unknown or endless entries.</summary>
+    private static string TotalText(List<RowView> rows, int next, bool running, bool loop)
+    {
+        double total = 0;
+        int unknown = 0;
+        int endless = -1;
+        for (int i = Math.Max(0, next); i < rows.Count; i++)
+        {
+            if (rows[i].Eta is not { } eta) continue;
+            if (eta.Kind == EtaKind.Unbounded) { endless = i; break; }
+            if (eta.Kind == EtaKind.Unknown) unknown++;
+            else total += eta.Ms;
+        }
+
+        string label = running ? "Time left" : "Queue length";
+        string text;
+        if (endless >= 0)
+            text = total > 0
+                ? $"{label}: ~{Eta.Format(total)}, then entry {endless + 1} runs until it is stopped"
+                : $"Entry {endless + 1} runs until it is stopped";
+        else if (total <= 0 && unknown > 0)
+            return "Time left: can't be estimated for these stop conditions";
+        else
+        {
+            text = $"{label}: {(unknown > 0 ? "at least " : "")}~{Eta.Format(total)}";
+            if (loop) text += next > 0 ? " left this pass" : " per loop";
+            else if (running && total > 0)
+            {
+                var at = DateTime.Now.AddMilliseconds(total);
+                text += $"  ·  done around {(at.Date == DateTime.Today ? at.ToString("HH:mm") : at.ToString("ddd HH:mm"))}";
+            }
+        }
+        if (unknown > 0) text += $"  ({unknown} {(unknown == 1 ? "entry" : "entries")} can't be estimated)";
+        return text;
+    }
+
     private void RebuildRows(List<RowView> rows)
     {
         foreach (var child in _rows.GetChildren())
@@ -584,6 +756,7 @@ public sealed class QueueUi
             if (!ReferenceEquals(child, _empty)) child.QueueFree();
         }
         _rowWidgets.Clear();
+        _rowTips.Clear();
         _rowCurrent.Clear();
         _rowStyled.Clear();
 
@@ -624,12 +797,18 @@ public sealed class QueueUi
             text.AddChild(cond);
             line.AddChild(text);
 
+            // Estimated time left for this entry, right-aligned so long condition text can't hide it.
+            var etaLabel = new Label { CustomMinimumSize = new Vector2(64, 0), HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Center };
+            line.AddChild(etaLabel);
+
             line.AddChild(SmallButton("^", "Move up", () => _manager.Move(index, -1)));
             line.AddChild(SmallButton("v", "Move down", () => _manager.Move(index, +1)));
             line.AddChild(SmallButton("x", "Remove", () => _manager.Remove(index)));
 
             _rows.AddChild(bg);
-            _rowWidgets.Add((cond, marker, bg));
+            _rowWidgets.Add((cond, marker, bg, etaLabel));
+            _rowTips.Add("");
             _rowCurrent.Add(false);
             _rowStyled.Add(false);
         }

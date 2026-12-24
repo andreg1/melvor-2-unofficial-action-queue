@@ -1,0 +1,652 @@
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using System.Text.Json;
+using GamesByMalcs.Melvor2.Components.Actions;
+using GamesByMalcs.Melvor2.Components.ActionUntilX;
+using GamesByMalcs.Melvor2.Components.MasteryGuild;
+using GamesByMalcs.Melvor2.Data.Items;
+
+namespace ActionQueue;
+
+public enum EtaKind { Known, Unbounded, Unknown }
+
+/// <summary>Estimated time an entry still needs. Ms is only meaningful for Known.</summary>
+public readonly record struct Eta(EtaKind Kind, double Ms, bool Limited = false)
+{
+    public static readonly Eta Unknown = new(EtaKind.Unknown, 0);
+    public static readonly Eta Unbounded = new(EtaKind.Unbounded, 0);
+    public static Eta Of(double ms, bool limited = false) => new(EtaKind.Known, Math.Max(0, ms), limited);
+
+    public string Short() => Kind switch
+    {
+        EtaKind.Known => "~" + Format(Ms),
+        EtaKind.Unbounded => "no end",
+        _ => "?",
+    };
+
+    public static string Format(double ms)
+    {
+        var t = TimeSpan.FromMilliseconds(Math.Max(0, ms));
+        if (t.TotalSeconds < 60) return $"{Math.Max(1, (int)t.TotalSeconds)}s";
+        if (t.TotalMinutes < 60) return $"{(int)t.TotalMinutes}m";
+        if (t.TotalHours < 48) return $"{(int)t.TotalHours}h {t.Minutes}m";
+        return $"{(int)t.TotalDays}d {t.Hours}h";
+    }
+}
+
+/// <summary>
+/// Rates measured while entries run (ms per action, goal units per action), remembered across
+/// sessions in rates.json. Measured rates beat the static numbers from the game's stats, which
+/// ignore random effects (double drops, preservation, tree health, ...).
+/// </summary>
+internal sealed class RateBook
+{
+    private sealed class Data
+    {
+        public Dictionary<string, double> MsPerAction { get; set; } = new();
+        public Dictionary<string, double> UnitsPerAction { get; set; } = new();
+    }
+
+    private readonly object _lock = new();
+    private Data _data = new();
+    private string? _path;
+    private bool _dirty;
+
+    public void Load(string path)
+    {
+        lock (_lock)
+        {
+            _path = path;
+            try { if (File.Exists(path)) _data = JsonSerializer.Deserialize<Data>(File.ReadAllText(path)) ?? new Data(); }
+            catch (Exception e) { ModEntry.LogError($"Could not read {path}: {e.Message}"); _data = new Data(); }
+        }
+    }
+
+    public double? Ms(string key) { lock (_lock) return _data.MsPerAction.TryGetValue(key, out var v) ? v : null; }
+    public double? Units(string key) { lock (_lock) return _data.UnitsPerAction.TryGetValue(key, out var v) ? v : null; }
+
+    public void LearnMs(string key, double value) => Learn(_data.MsPerAction, key, value);
+    public void LearnUnits(string key, double value) => Learn(_data.UnitsPerAction, key, value);
+
+    private void Learn(Dictionary<string, double> map, string key, double value)
+    {
+        if (!double.IsFinite(value) || value <= 0) return;
+        lock (_lock)
+        {
+            // Blend with what we knew, so one unlucky run doesn't swing the estimate.
+            map[key] = map.TryGetValue(key, out var old) ? old * 0.5 + value * 0.5 : value;
+            _dirty = true;
+        }
+    }
+
+    public void Flush()
+    {
+        string? json, path;
+        lock (_lock)
+        {
+            if (!_dirty || _path == null) return;
+            _dirty = false;
+            json = JsonSerializer.Serialize(_data);
+            path = _path;
+        }
+        try
+        {
+            File.WriteAllText(path + ".tmp", json);
+            File.Move(path + ".tmp", path, overwrite: true);
+        }
+        catch (Exception e) { ModEntry.LogError($"Could not write {path}: {e.Message}"); }
+    }
+}
+
+/// <summary>
+/// Estimates how long queue entries take: remaining "units" (actions, items, XP...) divided by units
+/// per action, times ms per action. Rates come from the running entry when it has run a while, then
+/// from rates measured on earlier runs, then from the game's per-recipe stats.
+/// </summary>
+/// <summary>One mastery task in the hover box: BBCode description, percent done, estimate.</summary>
+public sealed record TaskLine(string Bbcode, string Progress, string Eta, bool OutOfMaterials);
+
+internal static class Estimator
+{
+    public static readonly RateBook Rates = new();
+
+    private const int MinLiveActions = 3;
+
+    private enum Unit { None, Actions, Creations, Gain, Own, Spend, Remaining, Xp }
+
+    // ------------------------------------------------------------------ public API
+
+    public static Eta For(QueueEntry e, bool isCurrent)
+    {
+        try { return Compute(e, isCurrent, out _); }
+        catch (Exception) { return Eta.Unknown; }
+    }
+
+    /// <summary>
+    /// Estimates the queue from <paramref name="from"/> onwards, in order, carrying an inventory
+    /// forecast: each entry sees the items earlier entries are expected to make and use. Returns the
+    /// estimate and the mastery task breakdown per entry (null before <paramref name="from"/>).
+    /// UI thread only.
+    /// </summary>
+    public static (Eta eta, List<TaskLine> tasks)?[] ForQueue(IReadOnlyList<QueueEntry> entries, int from, int current, bool running)
+    {
+        var result = new (Eta, List<TaskLine>)?[entries.Count];
+        s_ledger = new Dictionary<string, double>();
+        s_taskLedger = new Dictionary<object, double>(ReferenceEqualityComparer.Instance);
+        s_xpLedger = new Dictionary<object, double>(ReferenceEqualityComparer.Instance);
+        try
+        {
+            for (int i = Math.Max(0, from); i < entries.Count; i++)
+            {
+                var e = entries[i];
+                bool isCurrent = running && i == current;
+                Eta eta;
+                double? actions = null;
+                try { eta = Compute(e, isCurrent, out actions); }
+                catch (Exception) { eta = Eta.Unknown; }
+                result[i] = (eta, TaskBreakdown(e, isCurrent));
+                if (actions is { } n && n > 0 && e.IsResolved)
+                {
+                    try { ApplyFlows(e, n); } catch (Exception) { /* forecast is best effort */ }
+                    try { ApplyTaskFlows(e, isCurrent, n); } catch (Exception) { /* forecast is best effort */ }
+                }
+            }
+        }
+        finally { s_ledger = null; s_taskLedger = null; s_xpLedger = null; }
+        return result;
+    }
+
+    /// <summary>
+    /// Forecast change per item id (made minus used by earlier entries) while ForQueue runs. Thread-static,
+    /// so the game-thread paths (measuring, learning) always see the real inventory.
+    /// </summary>
+    [ThreadStatic] private static Dictionary<string, double>? s_ledger;
+
+    /// <summary>Forecast XP earned by earlier entries, per skill (ExperienceComponent), while ForQueue runs.</summary>
+    [ThreadStatic] private static Dictionary<object, double>? s_xpLedger;
+
+    private static double Have(IInventoryWalletComponent inv, Item item)
+    {
+        double have = inv.Inventory.GetQuantity(item);
+        if (s_ledger != null && s_ledger.TryGetValue(item.Id, out var delta)) have += delta;
+        return Math.Max(0, have);
+    }
+
+    /// <summary>Adds what <paramref name="actions"/> actions of this entry make, and removes what they use.</summary>
+    private static void ApplyFlows(QueueEntry e, double actions)
+    {
+        if (s_ledger is not { } ledger) return;
+        var stats = Stats(e.Target!);
+        double steps = StepsPerCraft(stats);
+        void Add(Item item, double perAction)
+            => ledger[item.Id] = (ledger.TryGetValue(item.Id, out var v) ? v : 0) + perAction * actions;
+
+        bool made = false;
+        if (Prop(Prop(stats, "Product"), "Value") is ItemQuantity single) { Add(single.Item, single.Quantity / steps); made = true; }
+        foreach (var v in Values(Prop(stats, "Products")))
+            if (v is ItemQuantityChance qc) { Add(qc.Item, qc.Quantity * Math.Clamp(qc.Chance, 0, 1) / steps); made = true; }
+        if (!made && Prop(e.Adapter!.Describe(e.Target!), "Product") is ItemQuantity main && Num(Prop(stats, "ProductQuantity")) is { } q)
+            Add(main.Item, q / steps);
+        foreach (var v in Values(Prop(stats, "ItemCost")))
+            if (v is ItemQuantity iq && iq.Quantity > 0) Add(iq.Item, -iq.Quantity / steps);
+
+        if (s_xpLedger != null && e.Experience is { } xp && Num(Prop(Prop(stats, "Experience"), "XpToAdd")) is { } xpPer)
+            s_xpLedger[xp] = (s_xpLedger.TryGetValue(xp, out var x) ? x : 0) + xpPer / steps * actions;
+    }
+
+    /// <summary>Called by QueueEntry when a run starts (or resumes): remembers the starting point.</summary>
+    public static void Baseline(QueueEntry e)
+    {
+        e.BaseActions = e.ActionsDone;
+        e.BaseElapsedMs = e.ElapsedMs;
+        e.ElapsedAtLastAction = e.ElapsedMs;
+        e.BaseProgress = SafeProgress(e);
+        e.TaskBase = null;
+        if (e.Kind is StopKind.MasteryTask or StopKind.MasteryTasks && e.MasteryTaskList is { } tasks)
+        {
+            e.TaskBase = new Dictionary<object, double>(ReferenceEqualityComparer.Instance);
+            foreach (var t in tasks)
+                if (TaskProgress(t) is { } p) e.TaskBase[t] = p.done;
+        }
+    }
+
+    /// <summary>Called by QueueEntry when a run ends: keeps what was measured for next time.</summary>
+    public static void Learn(QueueEntry e)
+    {
+        int actions = e.ActionsDone - e.BaseActions;
+        if (actions < MinLiveActions || !e.IsResolved) return;
+        Rates.LearnMs(MsKey(e), (e.ElapsedMs - e.BaseElapsedMs) / actions);
+        if (e.BaseProgress is { } start && SafeProgress(e) is { } now && now > start)
+            Rates.LearnUnits(UnitsKey(e), (now - start) / actions);
+        if (e.TaskBase != null)
+            foreach (var (task, from) in e.TaskBase)
+                if (task is ActiveMasteryGuildTask t && TaskProgress(t) is { } p && p.done > from)
+                    Rates.LearnUnits(TaskKey(e, t), (p.done - from) / actions);
+    }
+
+    // ------------------------------------------------------------------ core
+
+    /// <param name="actions">Actions the entry is expected to perform (for the inventory forecast), if known.</param>
+    private static Eta Compute(QueueEntry e, bool isCurrent, out double? actions)
+    {
+        var count = new ActionCount();
+        var eta = Compute(e, isCurrent, count);
+        actions = count.Value;
+        return eta;
+    }
+
+    private sealed class ActionCount { public double? Value; }
+
+    private static Eta Compute(QueueEntry e, bool isCurrent, ActionCount actions)
+    {
+        if (!e.IsResolved) return Eta.Unknown;
+        var stats = Stats(e.Target!);
+        double? ms = MsPerAction(e, isCurrent, stats);
+
+        if (e.Kind == StopKind.Minutes)
+        {
+            double left = Math.Max(0, e.Amount * 60_000.0 - (isCurrent ? e.ElapsedMs : 0));
+            if (ms is not > 0) return Eta.Of(left);
+            double byTime = Math.Floor(left / ms.Value);
+            // Crafting can run out of materials before the time is up.
+            if (MaxActionsByMaterials(e.Component!, stats) is { } cap && cap < byTime)
+            {
+                actions.Value = cap;
+                return Eta.Of(cap * ms.Value, limited: true);
+            }
+            actions.Value = byTime;
+            return Eta.Of(left);
+        }
+        if (e.Kind == StopKind.MasteryUnlock)
+            return Eta.Unknown;
+
+        if (ms is not { } msPer) return Eta.Unknown;
+        double? materialCap = MaxActionsByMaterials(e.Component!, stats);
+
+        Eta Capped(double needed)
+        {
+            bool limited = materialCap is { } cap && cap < needed;
+            actions.Value = limited ? materialCap!.Value : needed;
+            return Eta.Of(actions.Value.Value * msPer, limited);
+        }
+        Eta UntilOutOfMaterials()
+        {
+            actions.Value = materialCap;
+            return materialCap is { } c ? Eta.Of(c * msPer) : Eta.Unknown;
+        }
+
+        // If the stop condition itself can't be estimated, say so ("?") rather than showing the time
+        // until materials run out as if it were the estimate.
+        if (e.Kind is StopKind.MasteryTask or StopKind.MasteryTasks)
+            return MasteryActions(e, isCurrent, stats) is { } needed ? Capped(needed) : Eta.Unknown;
+
+        if (e.Kind == StopKind.UntilStopped)
+            return materialCap != null ? UntilOutOfMaterials() : Eta.Unbounded;
+
+        var unit = UnitOf(e);
+        double? remaining = RemainingUnits(e, unit, isCurrent);
+        double? perAction = UnitsPerAction(e, unit, isCurrent, stats);
+        if (remaining is not { } rem || perAction is not { } per || per <= 0)
+            return Eta.Unknown;
+        return Capped(Math.Ceiling(Math.Max(0, rem) / per));
+    }
+
+    private static Unit UnitOf(QueueEntry e)
+    {
+        switch (e.Kind)
+        {
+            case StopKind.Actions: return Unit.Actions;
+            case StopKind.Level: return Unit.Xp;
+            case StopKind.GameOption:
+                string t = e.OptionType ?? "";
+                if (t.Contains("Creation")) return Unit.Creations;
+                if (t.Contains("Level")) return Unit.Xp;
+                if (t.Contains("Gain")) return Unit.Gain;
+                if (t.Contains("Own")) return Unit.Own;
+                if (t.Contains("Spend")) return Unit.Spend;
+                if (t.Contains("Remaining")) return Unit.Remaining;
+                return Unit.None;
+            default: return Unit.None;
+        }
+    }
+
+    /// <summary>How many units are left before the stop condition is met.</summary>
+    private static double? RemainingUnits(QueueEntry e, Unit unit, bool isCurrent)
+    {
+        switch (unit)
+        {
+            case Unit.Actions:
+                return e.Amount - (isCurrent ? e.ActionsDone : 0);
+            case Unit.Creations or Unit.Gain or Unit.Spend:
+                if (isCurrent && e.Goal is { } g) return g.MaxProgress - g.CurrentProgress;
+                return e.Amount;
+            case Unit.Own:
+                return Owned(e) is { } own ? e.Amount - own : null;
+            case Unit.Remaining:
+                return Owned(e) is { } have ? have - e.Amount : null;
+            case Unit.Xp:
+                if (e.Experience is not { } xp) return null;
+                int level = (int)e.Amount;
+                if (xp.Level >= level) return 0;
+                // Include XP earlier queue entries of the same skill are forecast to earn.
+                double forecastXp = xp.Xp + (s_xpLedger != null && s_xpLedger.TryGetValue(xp, out var gained) ? gained : 0);
+                return Math.Max(0, xp.Table.GetXpForLevel(level) - forecastXp);
+            default:
+                return null;
+        }
+    }
+
+    private static double? UnitsPerAction(QueueEntry e, Unit unit, bool isCurrent, object? stats)
+    {
+        if (unit == Unit.Actions) return 1;
+        if (unit == Unit.Creations) return 1 / StepsPerCraft(stats);
+
+        // 1. Live rate of the running entry.
+        int actions = e.ActionsDone - e.BaseActions;
+        if (isCurrent && actions >= MinLiveActions && e.BaseProgress is { } start && SafeProgress(e) is { } now && now > start)
+            return (now - start) / actions;
+        // 2. Measured on an earlier run.
+        if (Rates.Units(UnitsKey(e)) is { } learned) return learned;
+        // 3. The game's per-recipe stats.
+        var item = SelectedItem(e);
+        return unit switch
+        {
+            Unit.Xp => Num(Prop(Prop(stats, "Experience"), "XpToAdd")) / StepsPerCraft(stats),
+            Unit.Gain or Unit.Own => item != null ? ProductPerAction(stats, item, e.Adapter!.Describe(e.Target!)) : null,
+            Unit.Spend or Unit.Remaining => item != null ? CostPerAction(stats, item) : null,
+            _ => null,
+        };
+    }
+
+    private static double? MsPerAction(QueueEntry e, bool isCurrent, object? stats)
+    {
+        int actions = e.ActionsDone - e.BaseActions;
+        if (isCurrent && actions >= MinLiveActions)
+            return (e.ElapsedAtLastAction - e.BaseElapsedMs) / actions;
+        if (Rates.Ms(MsKey(e)) is { } learned) return learned;
+        return Num(Prop(stats, "Interval"));
+    }
+
+    /// <summary>The progress measure for the entry's unit, for measuring rates. Null when not tracked.</summary>
+    private static double? SafeProgress(QueueEntry e)
+    {
+        try
+        {
+            return UnitOf(e) switch
+            {
+                Unit.Creations or Unit.Gain or Unit.Spend => e.Goal?.CurrentProgress,
+                Unit.Own => Owned(e),
+                Unit.Remaining => Owned(e) is { } o ? -o : null,
+                Unit.Xp => e.Experience?.Xp,
+                _ => null,
+            };
+        }
+        catch (Exception) { return null; }
+    }
+
+    // ------------------------------------------------------------------ mastery tasks
+
+    /// <summary>(done, needed) in the task's own units: goal progress, or condition progress (0..1).</summary>
+    private static (double done, double needed)? TaskProgress(ActiveMasteryGuildTask t)
+    {
+        if (t.ActiveGoal is { } g) return (g.CurrentProgress, g.MaxProgress);
+        if (t.ConditionGoal is { } c) return (Math.Clamp(c.ProgressPercent, 0, 1), 1);
+        return null; // trigger tasks (one-off events) can't be measured
+    }
+
+    /// <summary>
+    /// Actions until the entry's mastery stop is met: for "Next Mastery Task" the soonest unfinished
+    /// task, for "Recipe Mastery Tasks" the slowest (they all progress from the same actions).
+    /// </summary>
+    private static double? MasteryActions(QueueEntry e, bool isCurrent, object? stats)
+    {
+        double? soonest = null, slowest = 0;
+        foreach (var need in TaskNeeds(e, isCurrent, stats))
+        {
+            if (need.Done) { if (e.Kind == StopKind.MasteryTask && isCurrent && need.Task.IsComplete) return 0; continue; }
+            if (need.Actions is { } n) soonest = soonest is { } s ? Math.Min(s, n) : n;
+            if (slowest is { } sl) slowest = need.Actions is { } n2 ? Math.Max(sl, n2) : null; // one unknown task makes "all" unknown
+        }
+        // "Next task": the soonest known one. "All tasks": the slowest, or unknown if any task can't be estimated.
+        return e.Kind == StopKind.MasteryTask ? soonest : slowest;
+    }
+
+    private sealed record TaskNeed(ActiveMasteryGuildTask Task, (double done, double needed)? Progress, double? PerAction, double? Actions, bool Done);
+
+    /// <summary>The recipe tasks an entry advances (the running entry's own list while it runs).</summary>
+    private static List<ActiveMasteryGuildTask> TasksOf(QueueEntry e, bool isCurrent)
+    {
+        if (isCurrent && e.MasteryTaskList != null) return e.MasteryTaskList;
+        // Cached (the lookup walks the game data), but refreshed every 30 s so it follows the guild.
+        long now = System.Environment.TickCount64;
+        if (e.EstimateTasks == null || now - e.EstimateTasksAt > 30_000)
+        {
+            e.EstimateTasks = MasteryStops.RecipeTasks(e.Component!, e.Target!);
+            e.EstimateTasksAt = now;
+        }
+        return e.EstimateTasks;
+    }
+
+    /// <summary>
+    /// Each of the entry's recipe tasks: progress (including what earlier queue entries are forecast to
+    /// add), progress per action, and the actions it still needs (null = can't tell).
+    /// </summary>
+    private static List<TaskNeed> TaskNeeds(QueueEntry e, bool isCurrent, object? stats)
+    {
+        var tasks = TasksOf(e, isCurrent);
+        int actions = e.ActionsDone - e.BaseActions;
+        var result = new List<TaskNeed>(tasks.Count);
+        foreach (var t in tasks)
+        {
+            var progress = ForecastProgress(t);
+            if (t.IsComplete || progress is { } fp && fp.done >= fp.needed) { result.Add(new TaskNeed(t, progress, null, 0, true)); continue; }
+            double? perAction = null;
+            // 1. live, 2. measured before, 3. from the goal's definition and the recipe's stats
+            if (isCurrent && TaskProgress(t) is { } now && actions >= MinLiveActions && e.TaskBase != null
+                && e.TaskBase.TryGetValue(t, out var from) && now.done > from)
+                perAction = (now.done - from) / actions;
+            perAction ??= Rates.Units(TaskKey(e, t));
+            perAction ??= StaticTaskRate(e, t, stats);
+            double? need = progress is { } p && perAction is { } r && r > 0 ? Math.Ceiling(Math.Max(0, p.needed - p.done) / r) : null;
+            result.Add(new TaskNeed(t, progress, perAction, need, false));
+        }
+        return result;
+    }
+
+    /// <summary>Task progress plus what earlier entries in the queue are forecast to add (during ForQueue).</summary>
+    private static (double done, double needed)? ForecastProgress(ActiveMasteryGuildTask t)
+    {
+        if (TaskProgress(t) is not { } p) return null;
+        if (s_taskLedger != null && s_taskLedger.TryGetValue(t, out var added)) p.done += added;
+        return p;
+    }
+
+    /// <summary>Forecast task progress added by earlier entries (by task object) while ForQueue runs.</summary>
+    [ThreadStatic] private static Dictionary<object, double>? s_taskLedger;
+
+    /// <summary>Records the task progress <paramref name="actions"/> actions of this entry will make.</summary>
+    private static void ApplyTaskFlows(QueueEntry e, bool isCurrent, double actions)
+    {
+        if (s_taskLedger == null) return;
+        foreach (var need in TaskNeeds(e, isCurrent, Stats(e.Target!)))
+            if (!need.Done && need.PerAction is { } r)
+                s_taskLedger[need.Task] = (s_taskLedger.TryGetValue(need.Task, out var v) ? v : 0) + r * actions;
+    }
+
+    /// <summary>
+    /// Per-task lines for the hover box: the game's description, % done (as forecast for when this
+    /// entry runs), and the estimate. Empty for entries without mastery task stops.
+    /// </summary>
+    public static List<TaskLine> TaskBreakdown(QueueEntry e, bool isCurrent)
+    {
+        var lines = new List<TaskLine>();
+        if (e.Kind is not (StopKind.MasteryTask or StopKind.MasteryTasks) || !e.IsResolved) return lines;
+        try
+        {
+            var stats = Stats(e.Target!);
+            double? msPer = MsPerAction(e, isCurrent, stats);
+            double? cap = MaxActionsByMaterials(e.Component!, stats);
+            foreach (var need in TaskNeeds(e, isCurrent, stats))
+            {
+                string name = TaskName(need.Task);
+                // Goal descriptions already show the game's "done / needed"; add the forecast percentage.
+                string progress = need.Progress is { } p && p.needed > 0 ? $"{Math.Clamp(p.done / p.needed, 0, 1):P0}" : "";
+                string eta;
+                if (need.Task.IsComplete) eta = "done";
+                else if (need.Done) eta = "done by an earlier entry";
+                else if (need.Actions is { } n && msPer is { } ms)
+                    eta = cap is { } c && c < n ? $"~{Eta.Format(c * ms)}, then out of materials" : "~" + Eta.Format(n * ms);
+                else eta = "?";
+                lines.Add(new TaskLine(name, progress, eta, !need.Done && eta.Contains("materials")));
+            }
+        }
+        catch (Exception) { /* tooltip is best effort */ }
+        return lines;
+    }
+
+    /// <summary>The game's own task text, as BBCode (with item icons), on one line.</summary>
+    private static string TaskName(ActiveMasteryGuildTask t)
+    {
+        string? text = null;
+        try { text = t.ActiveGoal?.GetDescription() ?? t.ConditionGoal?.GetTaskDescription(false, true); }
+        catch (Exception) { }
+        return (text ?? t.Task.Id).Replace("\n", " ").Trim();
+    }
+
+    /// <summary>Per-action progress for common task goals, worked out from the recipe's stats.</summary>
+    private static double? StaticTaskRate(QueueEntry e, ActiveMasteryGuildTask t, object? stats)
+    {
+        var recipe = e.Adapter!.Describe(e.Target!);
+        switch (t.Task.Goal)
+        {
+            case GainItemGoal gain:
+                return ProductPerAction(stats, gain.Item, recipe);
+            case GainItemValueGoal value:
+                // "Create N gold worth of products": product quantity x sell price.
+                if (MainProduct(stats, recipe) is not { } main) return null;
+                if (value.Item != null && value.Item.Id != main.item.Id) return null;
+                var sells = main.item.SellsFor;
+                return sells.Currency == value.Currency ? main.perAction * sells.Quantity : null;
+        }
+        // "Create N <recipe / category>" goals count creations, usually by product quantity.
+        string name = t.Task.Goal?.GetType().Name ?? "";
+        if (!(name.Contains("Recipe") || name.Contains("Craft") || name.Contains("Create"))) return null;
+        bool byQuantity = Prop(t.Task.Goal, "UseOutputQuantity") is not false;
+        return byQuantity && MainProduct(stats, recipe) is { } made ? made.perAction : 1 / StepsPerCraft(stats);
+    }
+
+    private static (Item item, double perAction)? MainProduct(object? stats, object? recipe)
+    {
+        if (Prop(Prop(stats, "Product"), "Value") is ItemQuantity single) return (single.Item, single.Quantity / StepsPerCraft(stats));
+        if (Values(Prop(stats, "Products")).FirstOrDefault() is ItemQuantity first) return (first.Item, first.Quantity / StepsPerCraft(stats));
+        if (Prop(recipe, "Product") is ItemQuantity main && Num(Prop(stats, "ProductQuantity")) is { } q)
+            return (main.Item, q / StepsPerCraft(stats));
+        return null;
+    }
+
+    private static string TaskKey(QueueEntry e, ActiveMasteryGuildTask t) => $"{MsKey(e)}|task:{t.Task.Id}";
+
+    // ------------------------------------------------------------------ game data (reflection on the recipe's Stats)
+
+    private static string MsKey(QueueEntry e) => $"{e.EntityId}|{e.ComponentId}|{e.TargetKey}";
+    private static string UnitsKey(QueueEntry e) => $"{MsKey(e)}|{e.OptionType ?? e.Kind.ToString()}|{e.ItemId}";
+
+    private static object? Stats(object target) => Prop(target, "Stats");
+
+    private static object? Prop(object? o, string name)
+    {
+        if (o == null) return null;
+        try { return o.GetType().GetProperty(name, BindingFlags.Public | BindingFlags.Instance)?.GetValue(o); }
+        catch (Exception) { return null; }
+    }
+
+    /// <summary>Value of a ValueStatNode (or a plain number).</summary>
+    private static double? Num(object? nodeOrValue)
+    {
+        object? v = nodeOrValue is null or double or int or long or float ? nodeOrValue : Prop(nodeOrValue, "Value");
+        return v switch { double d => d, int i => i, long l => l, float f => f, _ => null };
+    }
+
+    /// <summary>Items of a ValuesStatNode&lt;T&gt; (its Values are ValueStatNodes).</summary>
+    private static IEnumerable<object> Values(object? valuesNode)
+    {
+        if (Prop(valuesNode, "Values") is not IEnumerable list) yield break;
+        foreach (var node in list)
+            if (Prop(node, "Value") is { } v) yield return v;
+    }
+
+    /// <summary>
+    /// Actions per completed craft. The game fires an action per step, but products, XP and costs come
+    /// when the craft completes: artisan recipes take Stats.Steps steps; a tree falls after MaxHealth hits.
+    /// </summary>
+    private static double StepsPerCraft(object? stats)
+    {
+        if (stats == null) return 1;
+        if (stats.GetType().Name.StartsWith("Woodcutting", StringComparison.Ordinal))
+            return Math.Max(1, Num(Prop(stats, "MaxHealth")) ?? 1);
+        return Math.Max(1, Num(Prop(stats, "Steps")) ?? 1);
+    }
+
+    private static double? ProductPerAction(object? stats, Item item, object? recipe)
+    {
+        double total = 0;
+        if (Prop(Prop(stats, "Product"), "Value") is ItemQuantity single && single.Item.Id == item.Id) total += single.Quantity;
+        foreach (var v in Values(Prop(stats, "Products")))
+            if (v is ItemQuantityChance qc && qc.Item.Id == item.Id)
+                total += qc.Quantity * Math.Clamp(qc.Chance, 0, 1); // Chance is a 0..1 fraction, rolled per product
+        if (total > 0) return total / StepsPerCraft(stats);
+        // Gathering skills: ProductQuantity is for the recipe's main product only (not gems, bonus drops...).
+        if (Prop(recipe, "Product") is ItemQuantity main && main.Item.Id != item.Id) return null;
+        return Num(Prop(stats, "ProductQuantity")) is { } q && q > 0 ? q / StepsPerCraft(stats) : null;
+    }
+
+    private static double? CostPerAction(object? stats, Item item)
+    {
+        foreach (var v in Values(Prop(stats, "ItemCost")))
+            if (v is ItemQuantity iq && iq.Item.Id == item.Id && iq.Quantity > 0) return iq.Quantity / StepsPerCraft(stats);
+        return null;
+    }
+
+    /// <summary>Actions the current materials allow (crafting skills), or null when there are no costs.</summary>
+    private static double? MaxActionsByMaterials(ActionComponent component, object? stats)
+    {
+        if (component is not IInventoryWalletComponent inv) return null;
+        double? cap = null;
+        bool hasCosts = false;
+        foreach (var v in Values(Prop(stats, "ItemCost")))
+        {
+            if (v is not ItemQuantity iq || iq.Quantity <= 0) continue;
+            hasCosts = true;
+            double n = Math.Floor(Have(inv, iq.Item) / iq.Quantity);
+            cap = cap is { } c ? Math.Min(c, n) : n;
+        }
+        // Costs are paid once per craft, which takes StepsPerCraft actions.
+        return hasCosts && cap is { } crafts ? crafts * StepsPerCraft(stats) : null;
+    }
+
+    /// <summary>The item picked in an item/currency stop option (built lazily from the saved settings).</summary>
+    private static Item? SelectedItem(QueueEntry e)
+    {
+        if (e.OptionType == null || e.ItemId == null) return null;
+        if (e.EstimateOption == null)
+        {
+            var option = StopOptions.Build(e.Component!, e.Target!).FirstOrDefault(o => StopOptions.TypeKey(o) == e.OptionType);
+            if (option == null || !StopOptions.Apply(option, e.Amount, e.ItemId)) return null;
+            e.EstimateOption = option;
+        }
+        return e.EstimateOption is ItemCurrencyQuantityStopOption { IsItemSelected: true } sel ? sel.SelectedItem : null;
+    }
+
+    private static double? Owned(QueueEntry e)
+    {
+        if (e.Component is not IInventoryWalletComponent inv) return null;
+        if (SelectedItem(e) is { } item) return Have(inv, item);
+        if (e.EstimateOption is ItemCurrencyQuantityStopOption { IsCurrencySelected: true } cur)
+            return inv.Wallet.GetQuantity(cur.SelectedCurrency);
+        return null;
+    }
+}

@@ -61,6 +61,9 @@ public sealed class QueueManager
     /// <summary>Incremented on every visible change; the UI redraws when it changes.</summary>
     public int Revision { get; private set; }
 
+    /// <summary>The entry the queue is on or will start with next (for estimates).</summary>
+    public int NextIndex => CurrentIndex >= 0 ? CurrentIndex : _startAt >= 0 ? _startAt : 0;
+
     public QueueEntry? Current => CurrentIndex >= 0 && CurrentIndex < _entries.Count ? _entries[CurrentIndex] : null;
 
     // ------------------------------------------------------------------ binding
@@ -474,7 +477,10 @@ public sealed class QueueManager
         lock (Sync)
         {
             if (Running && Current is { } cur && ReferenceEquals(sender, cur.Component))
+            {
                 cur.ActionsDone++;
+                cur.ElapsedAtLastAction = cur.ElapsedMs;
+            }
         }
     }
 

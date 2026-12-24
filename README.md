@@ -87,6 +87,15 @@ How the queue behaves:
 - If an entry can't start (missing materials, level too low), the queue skips it and shows why.
 - If you start a different action by hand, the queue pauses and won't fight you.
 - If you stop the current action by hand, the queue moves on to the next entry.
+- **Time estimates:** each entry shows roughly how long it has left (e.g. "· ~25m"), and a line under
+  the status shows the total and when the queue should finish. Estimates come from each recipe's
+  action time and your current items, and switch to the measured speed once an entry has run a few
+  actions. Speeds measured on earlier runs are remembered (`rates.json`), so estimates improve the
+  more you use a recipe. Mastery task stops use each task's own progress (e.g. 1,787 / 2,500): "Next
+  Mastery Task" shows the soonest task, "Recipe Mastery Tasks" the slowest. "no end" marks entries
+  that only stop when you stop them. Entries are estimated in queue order: each one counts the items earlier entries
+  are expected to make and use. A **red** time means the entry will run out of materials before
+  its stop condition; hover the row for details (and, for mastery stops, each task's estimate).
 - **Offline:** the queue keeps advancing while the game catches up on offline time, both after
   sleep or alt-tab and after closing the game. Whenever the game saves, the queue's position and the
   current entry's progress are saved next to it. When that save loads, the queue resumes at the

@@ -56,10 +56,34 @@ public static class MasteryStops
 
         var refs = new HashSet<object>(ReferenceEqualityComparer.Instance) { data, target };
         foreach (var item in ProductsOf(component, target, data)) refs.Add(item);
+        // Tasks can count a whole group of recipes ("Create 1,500 Basic Magic Gear"). Groups are only
+        // matched on the goal's own properties: a sibling recipe's task reaches the same category
+        // through goal -> Recipe -> Category and must not count for this recipe.
+        var groups = new HashSet<object>(GroupsOf(data), ReferenceEqualityComparer.Instance);
 
+        bool Counts(object? goal) => Mentions(goal, refs, 0) || NamesGroup(goal, groups);
         return guild.ActiveTasks.Values
-            .Where(t => Mentions(t.Task.Goal, refs, 0) || Mentions(t.Task.ConditionGoal, refs, 0) || Mentions(t.Task.TriggerGoal, refs, 0))
+            .Where(t => Counts(t.Task.Goal) || Counts(t.Task.ConditionGoal) || Counts(t.Task.TriggerGoal))
             .ToList();
+    }
+
+    /// <summary>The recipe properties that name the groups a task can count ("Create N Basic Magic Gear").</summary>
+    private static readonly HashSet<string> s_groupProperties = new() { "Category", "Subcategory", "GoalCategories" };
+
+    private static IEnumerable<object> GroupsOf(object recipe)
+    {
+        foreach (var p in recipe.GetType().GetProperties(BindingFlags.Instance | BindingFlags.Public))
+        {
+            if (p.GetIndexParameters().Length != 0 || !s_groupProperties.Contains(p.Name)) continue;
+            object? v;
+            try { v = p.GetValue(recipe); } catch { continue; }
+            if (v is null or string) continue;
+            if (v is IEnumerable list)
+            {
+                foreach (var g in list) if (g != null) yield return g;
+            }
+            else yield return v;
+        }
     }
 
     private static IEnumerable<Item> ProductsOf(ActionComponent component, object target, object data)
@@ -67,6 +91,30 @@ public static class MasteryStops
         // Crafting skills know their products exactly; gathering recipes are read from their data.
         var produced = component.GetType().GetMethod("GetProducedRecipeItems")?.Invoke(component, new[] { target }) as List<Item>;
         return produced ?? StopOptions.ProductItems(data);
+    }
+
+    /// <summary>True when one of the goal's own properties is (or directly lists) one of the groups.</summary>
+    private static bool NamesGroup(object? goal, HashSet<object> groups)
+    {
+        if (goal == null || groups.Count == 0) return false;
+        foreach (var p in goal.GetType().GetProperties(BindingFlags.Instance | BindingFlags.Public))
+        {
+            if (p.GetIndexParameters().Length != 0) continue;
+            object? v;
+            try { v = p.GetValue(goal); } catch { continue; }
+            if (v == null || v is string) continue;
+            if (groups.Contains(v)) return true;
+            if (v is IEnumerable list && !(v is GameComponent || v is GameEntity))
+            {
+                int n = 0;
+                foreach (var element in list)
+                {
+                    if (++n > 200) break;
+                    if (element != null && groups.Contains(element)) return true;
+                }
+            }
+        }
+        return false;
     }
 
     /// <summary>Shallow reflection walk (2 levels) looking for any of the referenced objects.</summary>

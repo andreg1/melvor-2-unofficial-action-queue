@@ -9,7 +9,7 @@ namespace ActionQueue;
 /// <summary>Entry point called by MelvorModLoader at the start of Main._Ready().</summary>
 public static class ModEntry
 {
-    public const string Version = "1.7.3";
+    public const string Version = "1.8.6";
 
     public static QueueManager Manager { get; } = new();
     public static string DataDirectory { get; private set; } = "";
@@ -23,6 +23,7 @@ public static class ModEntry
         s_main = main;
         DataDirectory = Path.Combine(OS.GetUserDataDir(), "mods", "ActionQueue");
         Directory.CreateDirectory(DataDirectory);
+        Estimator.Rates.Load(Path.Combine(DataDirectory, "rates.json"));
         Log($"v{Version} loaded. Data: {DataDirectory}");
 
         main.StateChanged += (_, e) => OnStateChanged(e.NewValue);
@@ -66,6 +67,7 @@ public static class ModEntry
             s_ui?.Update();
             if (s_selfTest is { Finished: false } st) st.Update();
             Manager.FlushSave();
+            Estimator.Rates.Flush();
         }
         catch (Exception e)
         {
