@@ -49,7 +49,7 @@ files). Close the game and run `patch.ps1` again. It detects the new original an
 A **Queue** button appears in the bottom-left corner. Drag it to move it, and click it to open the panel.
 
 1. Choose a skill and what to do in the two dropdowns at the top of the panel. Adding an entry never
-   interrupts what you're doing. **Pick running** fills both dropdowns with what you're doing right now.
+   interrupts what you're doing.
    - Locked recipes are shown as "(locked)" and can still be queued. The queue skips them until they unlock.
    - Anything the game is still hiding from you is left out of the list.
    - Crafting skills preselect the recipe you have selected in the game.
@@ -68,6 +68,7 @@ A **Queue** button appears in the bottom-left corner. Drag it to move it, and cl
        its products is complete.
      - Both only appear when the recipe has such tasks. (Entries added with the old
        "Next Mastery Unlock" option still work.)
+   - The list shows how long **None** and the mastery options would take if started now.
 3. Press **Add to queue**. Repeat for as many entries as you want, then press **Start**. If the first
    entry is the action that's already running, it carries on without restarting.
 
@@ -81,17 +82,27 @@ Entry controls:
 Footer controls:
 - **Skip** ends the current entry.
 - **Loop** restarts from the top after the last entry.
+- **Saved…** opens the saved queues:
+  - type a name and press **Save** to keep the queue for later. It saves from the current entry on,
+    with the current entry's progress (e.g. 616/4,800), and leaves out entries already done.
+  - pick a saved queue and press **Load** to replace the current queue with it, or **Append** to add it to the end.
+  - **Delete** (click twice) removes a saved queue.
+  - Saved queues are shared by all your characters (`saved_queues.json`).
 - **–** (next to X) minimizes the panel to just the status, the current entry's progress and Pause/Skip. **+** expands it again.
 
 How the queue behaves:
 - If an entry can't start (missing materials, level too low), the queue skips it and shows why.
 - If you start a different action by hand, the queue pauses and won't fight you.
+- Pausing keeps the current entry's counted progress (actions, minutes, or goals like Products
+  Gained), so pressing Start carries on from e.g. 616/4,800 instead of starting over.
 - If you stop the current action by hand, the queue moves on to the next entry.
 - **Time estimates:** each entry shows roughly how long it has left (e.g. "· ~25m"), and a line under
   the status shows the total and when the queue should finish. Estimates come from each recipe's
   action time and your current items, and switch to the measured speed once an entry has run a few
   actions. Speeds measured on earlier runs are remembered (`rates.json`), so estimates improve the
-  more you use a recipe. Mastery task stops use each task's own progress (e.g. 1,787 / 2,500): "Next
+  more you use a recipe. Item amounts are a plain estimate from the recipe: its listed output and
+  full ingredient cost and step count, without doubling, preservation or step skipping, so real
+  runs usually do a little better. Mastery task stops use each task's own progress (e.g. 1,787 / 2,500): "Next
   Mastery Task" shows the soonest task, "Recipe Mastery Tasks" the slowest. "no end" marks entries
   that only stop when you stop them. Entries are estimated in queue order: each one counts the items earlier entries
   are expected to make and use. A **red** time means the entry will run out of materials before

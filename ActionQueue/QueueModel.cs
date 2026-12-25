@@ -43,6 +43,16 @@ public sealed class SavedEntry
     public string? OptionType { get; set; }
     public string? ItemId { get; set; }
     public string? StopLabel { get; set; }
+    /// <summary>Progress made before the entry was paused or saved for later (null = none).</summary>
+    public SavedProgress? Progress { get; set; }
+}
+
+/// <summary>Counted progress of an unfinished entry (actions, time, game goal such as Products Gained).</summary>
+public sealed class SavedProgress
+{
+    public int ActionsDone { get; set; }
+    public double ElapsedMs { get; set; }
+    public double? GoalProgress { get; set; }
 }
 
 public sealed class SavedQueue
@@ -92,6 +102,9 @@ public sealed class QueueEntry
     public object? Target { get; set; }
     public Texture2D? Icon { get; set; }
 
+    /// <summary>Progress kept from an earlier, unfinished run; put back when the entry next starts.</summary>
+    public SavedProgress? Carried;
+
     // Progress of the current run.
     public int ActionsDone;
     public double ElapsedMs;
@@ -134,6 +147,16 @@ public sealed class QueueEntry
         if (error == null)
         {
             _runActive = true;
+            // Kept progress is put back here but only dropped once the entry is really running
+            // (QueueManager.CarriedConsumed), so a start that fails afterwards doesn't lose it.
+            if (Carried is { } carried)
+            {
+                ActionsDone = carried.ActionsDone;
+                ElapsedMs = carried.ElapsedMs;
+                ElapsedAtLastAction = ElapsedMs;
+                if (_goal != null && carried.GoalProgress is { } p && p > 0)
+                    _goal.SetCurrentProgress(Math.Min(p, _goal.MaxProgress));
+            }
             try { Estimator.Baseline(this); } catch (Exception) { /* estimates are best effort */ }
         }
         return error;
@@ -195,6 +218,29 @@ public sealed class QueueEntry
         try { Estimator.Baseline(this); } catch (Exception) { /* estimates are best effort */ }
     }
 
+    /// <summary>
+    /// The current run's progress, when it is a count worth keeping (actions, minutes, or a game goal
+    /// like "Products Gained 616/4,800"); null otherwise. State-based stops (owned, level, mastery) need none.
+    /// </summary>
+    public SavedProgress? SnapshotProgress()
+    {
+        if (!_runActive) return null;
+        bool counted = Kind switch
+        {
+            StopKind.Actions => ActionsDone > 0,
+            StopKind.Minutes => ElapsedMs > 0,
+            StopKind.GameOption => _goal != null && _goal.CurrentProgress > 0,
+            _ => false,
+        };
+        return counted ? new SavedProgress { ActionsDone = ActionsDone, ElapsedMs = ElapsedMs, GoalProgress = _goal?.CurrentProgress } : null;
+    }
+
+    /// <summary>Remembers the current run's progress so the next start carries on from it.</summary>
+    public void KeepProgress()
+    {
+        if (SnapshotProgress() is { } p) Carried = p;
+    }
+
     public bool Matches(SavedRun run) =>
         EntityId == run.EntityId && ComponentId == run.ComponentId && TargetKey == run.TargetKey;
 
@@ -230,15 +276,17 @@ public sealed class QueueEntry
         switch (Kind)
         {
             case StopKind.Actions:
-                return active ? $"{ActionsDone:N0}/{(int)Amount:N0} actions" : $"{(int)Amount:N0} actions";
+                return active ? $"{ActionsDone:N0}/{(int)Amount:N0} actions"
+                    : Carried is { } ca ? $"{ca.ActionsDone:N0}/{(int)Amount:N0} actions" : $"{(int)Amount:N0} actions";
             case StopKind.Minutes:
-                return active ? $"{ElapsedMs / 60_000.0:0.0}/{Amount:0.#} min" : $"{Amount:0.#} min";
+                return active ? $"{ElapsedMs / 60_000.0:0.0}/{Amount:0.#} min"
+                    : Carried is { } cm ? $"{cm.ElapsedMs / 60_000.0:0.0}/{Amount:0.#} min" : $"{Amount:0.#} min";
             case StopKind.Level:
                 var lvl = Experience?.Level;
                 return lvl is { } l ? $"to level {(int)Amount} (now {l})" : $"to level {(int)Amount}";
             case StopKind.GameOption:
                 string label = StopLabel ?? OptionType ?? "stop condition";
-                if (!active) return label;
+                if (!active) return Carried?.GoalProgress is { } cg ? $"{label}  ({cg:N0}/{Amount:N0})" : label;
                 if (_goal != null) return $"{label}  ({_goal.CurrentProgress:N0}/{_goal.MaxProgress:N0})";
                 if (_condition != null) return $"{label}  ({Math.Clamp(_condition.ProgressPercent, 0, 1):P0})";
                 return label;
@@ -269,6 +317,7 @@ public sealed class QueueEntry
         EntityId = EntityId, ComponentId = ComponentId, TargetKey = TargetKey,
         Label = Label, Kind = Kind, Amount = Amount,
         OptionType = OptionType, ItemId = ItemId, StopLabel = StopLabel,
+        Progress = Carried,
     };
 }
 

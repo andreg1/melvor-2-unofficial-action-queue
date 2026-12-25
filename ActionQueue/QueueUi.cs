@@ -31,7 +31,7 @@ public sealed class QueueUi
     /// <summary>One line of the "Stop Condition" dropdown.</summary>
     private sealed record StopEntry(string Key, string Label, StopKind Kind, GamesByMalcs.Melvor2.Components.ActionUntilX.IStopOption? Option);
 
-    private readonly record struct RowView(string Label, string Condition, string? Error, bool Resolved, bool Current, Texture2D? Icon, Eta? Eta, string? Tasks);
+    private readonly record struct RowView(string Label, string Condition, string? Error, bool Resolved, bool Current, Texture2D? Icon, Eta? Eta, string? Tasks, string? Shortage);
 
     private static readonly Color Accent = new(0.95f, 0.75f, 0.30f);
     private const int PanelWidth = 580;
@@ -52,7 +52,12 @@ public sealed class QueueUi
     private readonly List<StopEntry> _stopEntries = new();
     private (object? component, object? target) _stopFor;
     private readonly Button _add;
-    private readonly Button _addRunning;
+    private readonly Button _savedToggle;
+    private readonly VBoxContainer _savedBox;
+    private readonly LineEdit _saveName;
+    private readonly OptionButton _savedList;
+    private readonly Button _deleteSaved;
+    private ulong _deleteArmedUntil;
     private readonly SearchDropdown _skill;
     private readonly SearchDropdown _target;
     private readonly List<GamesByMalcs.Melvor2.Components.Actions.ActionComponent> _skills = new();
@@ -85,7 +90,7 @@ public sealed class QueueUi
     private readonly List<bool> _rowStyled = new();
     private int _seenRevision = -1;
     private string _rowsSignature = "";
-    private (Eta eta, List<TaskLine> tasks)?[]? _estimates;
+    private (Eta eta, List<TaskLine> tasks, string? shortage)?[]? _estimates;
     private string _estimateKey = "";
     private long _estimatedAt;
 
@@ -269,10 +274,6 @@ public sealed class QueueUi
             TooltipText = "Adds the skill/target picked above to the end of the queue. Doesn't interrupt anything." }, GameStyle.GreenButton);
         _add.Pressed += AddPressed;
         addRow.AddChild(_add);
-        _addRunning = GameStyle.Variation(new Button { Text = "Pick running", FocusMode = Control.FocusModeEnum.None,
-            TooltipText = "Selects whatever you are doing right now in the pickers above." }, GameStyle.Button);
-        _addRunning.Pressed += PickRunning;
-        addRow.AddChild(_addRunning);
         root.AddChild(addRow);
         _fullOnly.Add(addRow);
 
@@ -289,7 +290,7 @@ public sealed class QueueUi
         _fullOnly.Add(listPanel);
         _empty = new Label
         {
-            Text = "The queue is empty.\n\n1. Pick a skill and what to do above (\"Pick running\" selects what you're doing now).\n2. Pick a stop condition and press \"Add to queue\". Nothing is interrupted.\n3. Repeat, then press Start.",
+            Text = "The queue is empty.\n\n1. Pick a skill and what to do above.\n2. Pick a stop condition and press \"Add to queue\". Nothing is interrupted.\n3. Repeat, then press Start.",
             AutowrapMode = TextServer.AutowrapMode.WordSmart,
         };
         _empty.AddThemeColorOverride("font_color", Muted);
@@ -307,10 +308,54 @@ public sealed class QueueUi
         _loop.Toggled += on => _manager.SetLoop(on);
         footer.AddChild(_loop);
         footer.AddChild(new Control { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill });
+        _savedToggle = GameStyle.Variation(new Button { Text = "Saved…", FocusMode = Control.FocusModeEnum.None, ToggleMode = true,
+            TooltipText = "Save this queue for later, or load one you saved." }, GameStyle.Button);
+        _savedToggle.Toggled += on => { _savedBox!.Visible = on; if (on) RefreshSavedList(); };
+        footer.AddChild(_savedToggle);
         _clear = GameStyle.Variation(new Button { Text = "Clear", FocusMode = Control.FocusModeEnum.None }, GameStyle.CancelButton);
         _clear.Pressed += () => _manager.Clear();
         footer.AddChild(_clear);
         root.AddChild(footer);
+
+        // Saved queues (shown with the "Saved…" button): save the current queue under a name, or load one.
+        _savedBox = new VBoxContainer { Visible = false };
+        _savedBox.AddThemeConstantOverride("separation", 6);
+        var saveRow = new HBoxContainer();
+        saveRow.AddThemeConstantOverride("separation", 6);
+        _saveName = new LineEdit { PlaceholderText = "Name for this queue…", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, MaxLength = 60 };
+        if (GameStyle.Dropdown() is { } nameBox)
+        {
+            _saveName.AddThemeStyleboxOverride("normal", nameBox);
+            _saveName.AddThemeStyleboxOverride("focus", new StyleBoxEmpty());
+        }
+        _saveName.TextSubmitted += _ => SaveCurrentQueue();
+        saveRow.AddChild(_saveName);
+        var saveButton = GameStyle.Variation(new Button { Text = "Save", FocusMode = Control.FocusModeEnum.None, CustomMinimumSize = new Vector2(80, 0),
+            TooltipText = "Save the current queue under this name (replaces a saved queue with the same name)." }, GameStyle.GreenButton);
+        saveButton.Pressed += SaveCurrentQueue;
+        saveRow.AddChild(saveButton);
+        _savedBox.AddChild(saveRow);
+
+        var loadRow = new HBoxContainer();
+        loadRow.AddThemeConstantOverride("separation", 6);
+        _savedList = GameStyle.Variation(new OptionButton { FocusMode = Control.FocusModeEnum.None, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, ClipText = true,
+            TooltipText = "Your saved queues (shared by all characters)." }, GameStyle.LightDropdown);
+        _savedList.ItemSelected += idx => { _saveName.Text = _savedList.GetItemText((int)idx); DisarmDelete(); };
+        loadRow.AddChild(_savedList);
+        var loadButton = GameStyle.Variation(new Button { Text = "Load", FocusMode = Control.FocusModeEnum.None,
+            TooltipText = "Replace the current queue with this one (stops the current queue)." }, GameStyle.Button);
+        loadButton.Pressed += () => { if (SelectedSaved() is { } name) Flash(_manager.LoadSavedQueue(name, append: false)); };
+        loadRow.AddChild(loadButton);
+        var appendButton = GameStyle.Variation(new Button { Text = "Append", FocusMode = Control.FocusModeEnum.None,
+            TooltipText = "Add this saved queue's entries to the end of the current queue." }, GameStyle.Button);
+        appendButton.Pressed += () => { if (SelectedSaved() is { } name) Flash(_manager.LoadSavedQueue(name, append: true)); };
+        loadRow.AddChild(appendButton);
+        _deleteSaved = GameStyle.Variation(new Button { Text = "Delete", FocusMode = Control.FocusModeEnum.None, CustomMinimumSize = new Vector2(84, 0),
+            TooltipText = "Delete this saved queue (click twice)." }, GameStyle.CancelButton);
+        _deleteSaved.Pressed += DeleteSelectedSaved;
+        loadRow.AddChild(_deleteSaved);
+        _savedBox.AddChild(loadRow);
+        root.AddChild(_savedBox);
 
         var hint = new Label { Text = $"Action Queue v{ModEntry.Version}  ·  starting another action by hand pauses the queue", AutowrapMode = TextServer.AutowrapMode.WordSmart };
         hint.AddThemeFontSizeOverride("font_size", 12);
@@ -319,6 +364,7 @@ public sealed class QueueUi
         _fullOnly.Add(hint);
         _fullOnly.Add(_loop);
         _fullOnly.Add(_clear);
+        _fullOnly.Add(_savedToggle);
 
         _panel.Visible = _settings.PanelOpen;
         ApplyMinimized();
@@ -339,6 +385,7 @@ public sealed class QueueUi
         bool min = _settings.Minimized;
         if (min) { _skill.Close(revert: true); _target.Close(revert: true); }
         foreach (var c in _fullOnly) c.Visible = !min;
+        _savedBox.Visible = !min && _savedToggle.ButtonPressed;
         _minimize.Text = min ? "+" : "–";
         _minimize.TooltipText = min ? "Expand" : "Minimize";
         _panel.CustomMinimumSize = new Vector2(min ? 360 : PanelWidth, 0);
@@ -491,7 +538,18 @@ public sealed class QueueUi
 
         if (stop.Option != null)
         {
-            try { _stopForm.AddChild(stop.Option.CreateSettingsForm()); }
+            try
+            {
+                // Creating the form applies the game's limit to the amount (e.g. "owned + 1"); remember
+                // the chosen amount and put it back once the limit is lifted.
+                var (amount, itemId) = StopOptions.Extract(stop.Option);
+                var form = stop.Option.CreateSettingsForm();
+                _stopForm.AddChild(form);
+                Uncap(form);
+                if (stop.Option is GamesByMalcs.Melvor2.Components.ActionUntilX.ItemCurrencyQuantityStopOption
+                    && Math.Abs(StopOptions.Extract(stop.Option).amount - amount) > 0.5)
+                    StopOptions.Apply(stop.Option, amount, itemId);
+            }
             catch (Exception e) { ModEntry.LogError($"Stop condition form failed: {e.Message}"); }
             return;
         }
@@ -528,7 +586,10 @@ public sealed class QueueUi
                 return new StopChoice(stop.Kind, 0, null, null, null);
         }
         var option = stop.Option!;
-        if (!option.IsConfigurationValid) { problem = $"\"{stop.Label}\" is already reached or not set up."; return null; }
+        // Owned/remaining targets may be "already reached" right now and still make sense later in the
+        // queue (earlier entries use or make the item); the entry is re-checked when its turn comes.
+        bool quantityTarget = option is GamesByMalcs.Melvor2.Components.ActionUntilX.ItemCurrencyQuantityStopOption q && (q.IsItemSelected || q.IsCurrencySelected);
+        if (!option.IsConfigurationValid && !quantityTarget) { problem = $"\"{stop.Label}\" is already reached or not set up."; return null; }
         var (amount, itemId) = StopOptions.Extract(option);
         return new StopChoice(StopKind.GameOption, amount, stop.Key, itemId, StopOptions.Describe(option));
     }
@@ -536,21 +597,114 @@ public sealed class QueueUi
     private void AddPressed()
     {
         if (SelectedComponent is not { } comp || SelectedTarget is not { } target) { Flash("Pick a skill and a target first."); return; }
+        CommitTypedValues(_stopForm);
+        SyncOptionAmount();
         var choice = CurrentStopChoice(out var problem);
         if (choice == null) { Flash(problem ?? "Invalid stop condition."); return; }
-        Flash(_manager.AddTarget(comp, target, choice));
+        string added = _manager.AddTarget(comp, target, choice);
+        if (SelectedStop?.Option is { IsConfigurationValid: false })
+            added += ". Already met right now: it runs only if earlier entries change that, otherwise it's skipped.";
+        Flash(added);
     }
 
-    private void PickRunning()
+    /// <summary>
+    /// The game's quantity boxes only take a typed number on Enter or when editing ends, and the Add
+    /// button doesn't take focus. Commit whatever is typed so "115" isn't read as the old value.
+    /// </summary>
+    private static void CommitTypedValues(Node node)
     {
-        var active = _manager.BoundGame?.ActionManager.ActiveActions.FirstOrDefault();
-        if (active == null) { Flash("Nothing is running right now."); return; }
-        int idx = _skills.IndexOf(active);
-        if (idx < 0) { Flash($"{active.Entity.DisplayName.Text} isn't supported by the queue yet."); return; }
-        _skill.Selected = idx;
-        _settings.Skill = active.Entity.Id;
-        SaveSettings();
-        RefreshTargets(selectDefault: true);
+        foreach (var child in node.GetChildren())
+        {
+            if (child is SpinBox spin)
+            {
+                try { spin.Apply(); } catch (Exception) { }
+                spin.GetLineEdit()?.ReleaseFocus();
+            }
+            CommitTypedValues(child);
+        }
+    }
+
+    /// <summary>
+    /// Safety net: if the game's form has one number box and the stop option still holds a different
+    /// amount (the form didn't pass the edit on), write the box's value into the option directly.
+    /// </summary>
+    private void SyncOptionAmount()
+    {
+        if (SelectedStop?.Option is not { } option) return;
+        var spins = new List<SpinBox>();
+        void Find(Node n) { foreach (var c in n.GetChildren()) { if (c is SpinBox sb) spins.Add(sb); Find(c); } }
+        Find(_stopForm);
+        if (spins.Count != 1) return;
+        var (amount, itemId) = StopOptions.Extract(option);
+        double shown = spins[0].Value;
+        if (Math.Abs(amount - shown) > 0.5)
+        {
+            ModEntry.Log($"Stop option held {amount}, box shows {shown}: using the box.");
+            StopOptions.Apply(option, shown, itemId);
+        }
+    }
+
+    /// <summary>
+    /// The game limits "Products Owned" to more than you own now and "Ingredients Remaining" to less,
+    /// because a lower/higher target would already be met. In a queue, earlier entries change those
+    /// amounts first, so lift the limit (the entry is checked again when it starts).
+    /// </summary>
+    private static void Uncap(Node node)
+    {
+        if (node is GamesByMalcs.Melvor2.Components.ActionUntilX.ItemCurrencyQuantityStopOptionView view)
+        {
+            try { view.CapMode = GamesByMalcs.Melvor2.Components.ActionUntilX.QuantityCapMode.None; }
+            catch (Exception e) { ModEntry.LogError($"Couldn't lift the quantity limit: {e.Message}"); }
+        }
+        foreach (var child in node.GetChildren()) Uncap(child);
+    }
+
+    // ------------------------------------------------------------------ saved queues
+
+    private void RefreshSavedList(string? select = null)
+    {
+        string? keep = select ?? SelectedSaved();
+        _savedList.Clear();
+        var names = SavedQueues.Names();
+        foreach (var n in names) _savedList.AddItem(n);
+        if (names.Count == 0) { _savedList.AddItem("(no saved queues yet)"); _savedList.SetItemDisabled(0, true); }
+        int idx = keep != null ? names.FindIndex(n => string.Equals(n, keep, StringComparison.CurrentCultureIgnoreCase)) : -1;
+        _savedList.Selected = names.Count == 0 ? -1 : Math.Max(0, idx);
+        DisarmDelete();
+    }
+
+    private string? SelectedSaved()
+    {
+        if (_savedList.Selected < 0 || _savedList.IsItemDisabled(_savedList.Selected)) { return null; }
+        return _savedList.GetItemText(_savedList.Selected);
+    }
+
+    private void SaveCurrentQueue()
+    {
+        string name = _saveName.Text.Trim();
+        Flash(_manager.SaveQueueAs(name));
+        if (name.Length > 0) RefreshSavedList(select: name);
+        _saveName.ReleaseFocus();
+    }
+
+    /// <summary>Delete needs a second click within 3 s.</summary>
+    private void DeleteSelectedSaved()
+    {
+        if (SelectedSaved() is not { } name) { Flash("Pick a saved queue first."); return; }
+        if (Time.GetTicksMsec() > _deleteArmedUntil)
+        {
+            _deleteArmedUntil = Time.GetTicksMsec() + 3000;
+            _deleteSaved.Text = "Sure?";
+            return;
+        }
+        Flash(_manager.DeleteSavedQueue(name));
+        RefreshSavedList();
+    }
+
+    private void DisarmDelete()
+    {
+        _deleteArmedUntil = 0;
+        _deleteSaved.Text = "Delete";
     }
 
     public bool PanelOpen => _panel.Visible;
@@ -610,6 +764,7 @@ public sealed class QueueUi
         if (!ReferenceEquals(_manager.BoundGame, _pickerGame)) RefreshSkills();
 
         if (_flashMessage != null && Time.GetTicksMsec() > _flashUntil) { _flashMessage = null; _seenRevision = -1; }
+        if (_deleteArmedUntil != 0 && Time.GetTicksMsec() > _deleteArmedUntil) DisarmDelete();
 
         if (_manager.Revision == _seenRevision) return;
         _seenRevision = _manager.Revision;
@@ -649,7 +804,7 @@ public sealed class QueueUi
                 Eta? eta = estimates[i] is { } est ? Steady(e, est.eta, isCurrent) : null;
                 var tasks = estimates[i]?.tasks;
                 string? tasksText = tasks is { Count: > 0 } ? TasksBbcode(tasks) : null;
-                rows.Add(new RowView(e.Label, e.ConditionText(isCurrent), e.LastError, e.IsResolved, isCurrent, e.Icon, eta, tasksText));
+                rows.Add(new RowView(e.Label, e.ConditionText(isCurrent), e.LastError, e.IsResolved, isCurrent, e.Icon, eta, tasksText, estimates[i]?.shortage));
             }
             if (_etaShown.Count > count)
             {
@@ -666,7 +821,6 @@ public sealed class QueueUi
         _skip.Disabled = !running;
         _clear.Disabled = count == 0;
         _add.Disabled = !bound;
-        _addRunning.Disabled = !bound;
         _loop.SetPressedNoSignal(loop);
         bool showMini = _settings.Minimized && running && current >= 0 && current < rows.Count;
         _mini.Visible = showMini;
@@ -690,7 +844,8 @@ public sealed class QueueUi
             etaLabel.Text = r.Eta is { Kind: not EtaKind.Unknown } eta ? eta.Short() : r.Eta != null ? "?" : "";
             bool limited = r.Eta is { Limited: true };
             etaLabel.AddThemeColorOverride("font_color", limited ? ErrorColor : r.Current ? Accent : Muted);
-            string warning = $"[color={TipRed}]Not enough materials for the full amount: it will stop early, after about this long.[/color]";
+            string warning = $"[color={TipRed}]Not enough materials for the full amount: it will stop early, after about this long.[/color]"
+                + (r.Shortage != null ? "\n\n" + r.Shortage : "");
             var tip = r.Tasks != null
                 ? ("Mastery Tasks for this Recipe", limited ? warning + "\n\n" + r.Tasks : r.Tasks)
                 : limited ? ("Not Enough Materials", warning) : ("", "");
@@ -865,7 +1020,9 @@ public sealed class QueueUi
             var text = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
             text.AddThemeConstantOverride("separation", 0);
             var name = new Label { Text = r.Resolved ? r.Label : r.Label + "  (missing)", ClipText = true, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-            var cond = new Label { ClipText = true, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            // Wraps onto a second line rather than cutting off the progress counter.
+            var cond = new Label { AutowrapMode = TextServer.AutowrapMode.WordSmart, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                CustomMinimumSize = new Vector2(120, 0) };
             cond.AddThemeFontSizeOverride("font_size", 13);
             text.AddChild(name);
             text.AddChild(cond);

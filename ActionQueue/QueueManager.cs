@@ -229,7 +229,10 @@ public sealed class QueueManager
             // If the current entry is already being performed (e.g. the player started it), keep it
             // and restart its stop-condition tracking.
             if (Current is { IsRunning: true } keep && keep.BeginRun() == null)
+            {
+                keep.Carried = null; // now part of the live run
                 Status = $"Running {CurrentIndex + 1}/{_entries.Count}: {keep.Label}";
+            }
             else
             {
                 // Carry on from the entry the queue was on when it paused (it is re-checked, so an
@@ -249,8 +252,11 @@ public sealed class QueueManager
         {
             Running = false;
             _resumePending = false;
+            KeepOrPassCurrent();
             Current?.EndRun();
             Status = reason;
+            // Kept progress reaches the queue file with the next game save (like the run snapshot),
+            // so it never gets ahead of the game's own save.
             Touch();
         }
     }
@@ -313,9 +319,104 @@ public sealed class QueueManager
             _entries.Clear();
             CurrentIndex = -1; _startAt = -1;
             Running = false;
+            _lastRun = null; _resumePending = false; // the old queue's run must not resume into a new one
             Status = "Queue cleared.";
             Changed();
         }
+    }
+
+    // ------------------------------------------------------------------ saved queues
+
+    private QueueEntry FromSaved(SavedEntry s)
+    {
+        var entry = new QueueEntry
+        {
+            EntityId = s.EntityId, ComponentId = s.ComponentId, TargetKey = s.TargetKey,
+            Label = s.Label, Kind = s.Kind, Amount = s.Amount,
+            OptionType = s.OptionType, ItemId = s.ItemId, StopLabel = s.StopLabel,
+            Carried = s.Progress,
+        };
+        Resolve(entry);
+        return entry;
+    }
+
+    /// <summary>Saves the current queue under a name for later (replacing one with the same name).</summary>
+    public string SaveQueueAs(string name)
+    {
+        name = name.Trim();
+        if (name.Length == 0) return "Type a name for the saved queue first.";
+        NamedQueue queue;
+        lock (Sync)
+        {
+            // From the current entry on: entries already done this pass are left out. A looping queue
+            // has no "done" entries, so it keeps the whole cycle, starting at the current entry.
+            int from = Math.Clamp(NextIndex, 0, _entries.Count);
+            int total = Loop ? _entries.Count : _entries.Count - from;
+            if (total == 0) return "Nothing left in the queue to save.";
+            var entries = new List<SavedEntry>();
+            for (int k = 0; k < total; k++)
+            {
+                int i = (from + k) % _entries.Count;
+                var saved = _entries[i].ToSaved();
+                // The running entry's progress so far (616/4,800 ...), so it carries on when loaded.
+                if (Running && i == CurrentIndex && _entries[i].SnapshotProgress() is { } live) saved.Progress = live;
+                entries.Add(saved);
+            }
+            queue = new NamedQueue { Name = name, Loop = Loop, SavedAtUtc = DateTime.UtcNow, Entries = entries };
+        }
+        if (SavedQueues.Put(queue) is not { } replaced) return "Couldn't write the saved queues file (see log).";
+        return $"{(replaced ? "Updated" : "Saved")} \"{name}\" ({queue.Entries.Count} entries).";
+    }
+
+    /// <summary>Loads a saved queue: replaces the current one (stopping it), or adds to the end.</summary>
+    public string LoadSavedQueue(string name, bool append)
+    {
+        if (SavedQueues.Get(name) is not { } queue) return $"No saved queue called \"{name}\".";
+        lock (Sync)
+        {
+            if (_game == null) return "No save loaded.";
+            if (!append)
+            {
+                foreach (var e in _entries) e.EndRun();
+                _entries.Clear();
+                CurrentIndex = -1; _startAt = -1;
+                Running = false;
+                _lastRun = null; _resumePending = false;
+                Loop = queue.Loop;
+            }
+            int unavailable = 0;
+            foreach (var saved in queue.Entries)
+            {
+                var entry = FromSaved(saved);
+                if (!entry.IsResolved) unavailable++;
+                _entries.Add(entry);
+            }
+            Status = append ? $"Added \"{queue.Name}\" to the queue." : $"Loaded \"{queue.Name}\". Press Start to run it.";
+            Changed();
+            string note = unavailable > 0 ? $" {unavailable} couldn't be found in this save and will be skipped." : "";
+            return (append ? $"Added {queue.Entries.Count} entries from \"{queue.Name}\"." : $"Loaded \"{queue.Name}\" ({queue.Entries.Count} entries).") + note;
+        }
+    }
+
+    public string DeleteSavedQueue(string name) => SavedQueues.Delete(name) switch
+    {
+        true => $"Deleted \"{name}\".",
+        false => $"No saved queue called \"{name}\".",
+        null => "Couldn't write the saved queues file (see log).",
+    };
+
+    /// <summary>
+    /// On pause: keep the current entry's progress, or, if it has just met its stop condition (the
+    /// queue hadn't moved on yet), make Start carry on from the next entry instead of redoing it.
+    /// </summary>
+    private void KeepOrPassCurrent()
+    {
+        if (Current is not { } c) return;
+        bool finished;
+        try { finished = c.IsConditionMet(); } catch (Exception) { finished = false; }
+        if (!finished) { c.KeepProgress(); return; }
+        c.Carried = null;
+        _startAt = CurrentIndex + 1 < _entries.Count ? CurrentIndex + 1 : Loop ? 0 : _entries.Count;
     }
 
     public void SetLoop(bool loop)
@@ -393,7 +494,8 @@ public sealed class QueueManager
 
             if (current != null && _game.ActionManager.HasActiveAction)
             {
-                // The player started something else by hand: step aside.
+                // The player started something else by hand: step aside (keeping the entry's progress).
+                KeepOrPassCurrent();
                 Running = false;
                 Status = "Paused: another action was started manually.";
                 Touch();
@@ -480,7 +582,7 @@ public sealed class QueueManager
             return false;
         }
 
-        if (entry.IsRunning) return true;
+        if (entry.IsRunning) { entry.Carried = null; return true; }
 
         // Some start methods silently fall back to a previously selected recipe when the requested
         // one's requirements aren't met; never leave the wrong thing running.
@@ -554,7 +656,7 @@ public sealed class QueueManager
         string? error;
         try { error = entry.BeginRun(); }
         catch (Exception e) { ModEntry.LogError($"Resuming {entry.Label} failed: {e}"); error = "stop condition error"; }
-        if (error == null) entry.RestoreProgress(run);
+        if (error == null) { entry.RestoreProgress(run); entry.Carried = null; }
         else entry.EndRun();
 
         CurrentIndex = index;
@@ -664,17 +766,7 @@ public sealed class QueueManager
             var saved = JsonSerializer.Deserialize<SavedQueue>(File.ReadAllText(_savePath));
             if (saved == null) return null;
             Loop = saved.Loop;
-            foreach (var s in saved.Entries)
-            {
-                var entry = new QueueEntry
-                {
-                    EntityId = s.EntityId, ComponentId = s.ComponentId, TargetKey = s.TargetKey,
-                    Label = s.Label, Kind = s.Kind, Amount = s.Amount,
-                    OptionType = s.OptionType, ItemId = s.ItemId, StopLabel = s.StopLabel,
-                };
-                Resolve(entry);
-                _entries.Add(entry);
-            }
+            foreach (var s in saved.Entries) _entries.Add(FromSaved(s));
             return saved.Run;
         }
         catch (Exception e)

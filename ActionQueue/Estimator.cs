@@ -133,9 +133,9 @@ internal static class Estimator
     /// estimate and the mastery task breakdown per entry (null before <paramref name="from"/>).
     /// UI thread only.
     /// </summary>
-    public static (Eta eta, List<TaskLine> tasks)?[] ForQueue(IReadOnlyList<QueueEntry> entries, int from, int current, bool running)
+    public static (Eta eta, List<TaskLine> tasks, string? shortage)?[] ForQueue(IReadOnlyList<QueueEntry> entries, int from, int current, bool running)
     {
-        var result = new (Eta, List<TaskLine>)?[entries.Count];
+        var result = new (Eta, List<TaskLine>, string?)?[entries.Count];
         s_ledger = new Dictionary<string, double>();
         s_taskLedger = new Dictionary<object, double>(ReferenceEqualityComparer.Instance);
         s_xpLedger = new Dictionary<object, double>(ReferenceEqualityComparer.Instance);
@@ -146,13 +146,27 @@ internal static class Estimator
                 var e = entries[i];
                 bool isCurrent = running && i == current;
                 Eta eta;
-                double? actions = null;
-                try { eta = Compute(e, isCurrent, out actions); }
+                double? actions = null, needed = null, crafts = null, craftsNeeded = null;
+                try { eta = Compute(e, isCurrent, out actions, out needed, out crafts, out craftsNeeded); }
                 catch (Exception) { eta = Eta.Unknown; }
-                result[i] = (eta, TaskBreakdown(e, isCurrent));
+                // Before this entry's own flows are applied: what it will find when it starts.
+                string? shortage = null;
+                if (eta.Limited && needed is { } want)
+                {
+                    // Shortage works in actions; express known crafts as their actions (crafts x steps).
+                    double wantActions = craftsNeeded is { } cn ? cn * StepsPerCraft(Stats(e.Target!)) : want;
+                    try { shortage = Shortage(e, wantActions); } catch (Exception) { /* best effort */ }
+                }
+                result[i] = (eta, TaskBreakdown(e, isCurrent), shortage);
                 if (actions is { } n && n > 0 && e.IsResolved)
                 {
-                    try { ApplyFlows(e, n); } catch (Exception) { /* forecast is best effort */ }
+                    // Items and XP follow crafts when they're known; otherwise the estimated actions.
+                    double flowActions = crafts is { } c ? c * StepsPerCraft(Stats(e.Target!)) : n;
+                    try
+                    {
+                        ApplyFlows(e, flowActions);
+                    }
+                    catch (Exception) { /* forecast is best effort */ }
                     try { ApplyTaskFlows(e, isCurrent, n); } catch (Exception) { /* forecast is best effort */ }
                 }
             }
@@ -175,6 +189,33 @@ internal static class Estimator
         double have = inv.Inventory.GetQuantity(item);
         if (s_ledger != null && s_ledger.TryGetValue(item.Id, out var delta)) have += delta;
         return Math.Max(0, have);
+    }
+
+    /// <summary>
+    /// The ingredients this entry runs short of for <paramref name="actions"/> actions, as a BBCode table:
+    /// item, needed, available when the entry starts (after earlier entries), missing. Null if none.
+    /// </summary>
+    private static string? Shortage(QueueEntry e, double actions)
+    {
+        if (e.Component is not IInventoryWalletComponent inv) return null;
+        var stats = Stats(e.Target!);
+        double steps = StepsPerCraft(stats);
+        var rows = new System.Text.StringBuilder();
+        foreach (var v in Values(Prop(stats, "ItemCost")))
+        {
+            if (v is not ItemQuantity iq || iq.Quantity <= 0) continue;
+            double need = Math.Ceiling(Math.Ceiling(actions / steps) * iq.Quantity);
+            double have = Math.Floor(Have(inv, iq.Item));
+            if (have >= need) continue;
+            string icon = iq.Item.Icon?.ResourcePath is { Length: > 0 } path ? $"[img height=1.25em]{path}[/img] " : "";
+            rows.Append($"[cell]{icon}{iq.Item.DisplayName.GetPluralText(2)}[/cell]")
+                .Append($"[cell][right]{need:N0}[/right][/cell][cell][right]{have:N0}[/right][/cell]")
+                .Append($"[cell][right][color=#F27366]{need - have:N0}[/color][/right][/cell]");
+        }
+        if (rows.Length == 0) return null;
+        return "[table=4][cell][color=#A89F86]Ingredient[/color][/cell][cell][right][color=#A89F86]Needed[/color][/right][/cell]"
+            + "[cell][right][color=#A89F86]Have[/color][/right][/cell][cell][right][color=#A89F86]Missing[/color][/right][/cell]"
+            + rows + "[/table]";
     }
 
     /// <summary>Adds what <paramref name="actions"/> actions of this entry make, and removes what they use.</summary>
@@ -232,15 +273,30 @@ internal static class Estimator
     // ------------------------------------------------------------------ core
 
     /// <param name="actions">Actions the entry is expected to perform (for the inventory forecast), if known.</param>
-    private static Eta Compute(QueueEntry e, bool isCurrent, out double? actions)
+    private static Eta Compute(QueueEntry e, bool isCurrent, out double? actions) => Compute(e, isCurrent, out actions, out _, out _, out _);
+
+    private static Eta Compute(QueueEntry e, bool isCurrent, out double? actions, out double? needed, out double? crafts, out double? craftsNeeded)
     {
         var count = new ActionCount();
         var eta = Compute(e, isCurrent, count);
         actions = count.Value;
+        needed = count.Needed;
+        crafts = count.Crafts;
+        craftsNeeded = count.CraftsNeeded;
         return eta;
     }
 
-    private sealed class ActionCount { public double? Value; }
+    private sealed class ActionCount
+    {
+        public double? Value;
+        /// <summary>Actions the stop condition needs, ignoring materials (to list what's missing).</summary>
+        public double? Needed;
+        /// <summary>
+        /// Crafts the stop needs / will do (after materials), when known directly from the goal (e.g.
+        /// "gain 115 staves" = 115 crafts). Items made and used follow crafts, not the measured actions.
+        /// </summary>
+        public double? CraftsNeeded, Crafts;
+    }
 
     private static Eta Compute(QueueEntry e, bool isCurrent, ActionCount actions)
     {
@@ -250,9 +306,10 @@ internal static class Estimator
 
         if (e.Kind == StopKind.Minutes)
         {
-            double left = Math.Max(0, e.Amount * 60_000.0 - (isCurrent ? e.ElapsedMs : 0));
+            double left = Math.Max(0, e.Amount * 60_000.0 - (isCurrent ? e.ElapsedMs : e.Carried?.ElapsedMs ?? 0));
             if (ms is not > 0) return Eta.Of(left);
             double byTime = Math.Floor(left / ms.Value);
+            actions.Needed = byTime;
             // Crafting can run out of materials before the time is up.
             if (MaxActionsByMaterials(e.Component!, stats) is { } cap && cap < byTime)
             {
@@ -270,6 +327,7 @@ internal static class Estimator
 
         Eta Capped(double needed)
         {
+            actions.Needed = needed;
             bool limited = materialCap is { } cap && cap < needed;
             actions.Value = limited ? materialCap!.Value : needed;
             return Eta.Of(actions.Value.Value * msPer, limited);
@@ -293,7 +351,31 @@ internal static class Estimator
         double? perAction = UnitsPerAction(e, unit, isCurrent, stats);
         if (remaining is not { } rem || perAction is not { } per || per <= 0)
             return Eta.Unknown;
-        return Capped(Math.Ceiling(Math.Max(0, rem) / per));
+        double neededActions = Math.Ceiling(Math.Max(0, rem) / per);
+        // Products Gained / Recipe Creations: the crafts are known from the goal itself. Use them for
+        // materials, so a measured speed (actions per craft) only changes the time, not the items.
+        if ((unit == Unit.Creations || unit == Unit.Gain || unit == Unit.Own) && CraftsFor(e, unit, Math.Max(0, rem), stats) is { } craftsNeeded && craftsNeeded > 0)
+        {
+            double steps = StepsPerCraft(stats);
+            double? materialCrafts = materialCap is { } mc ? Math.Floor(mc / steps) : null;
+            bool limited = materialCrafts is { } m && m < craftsNeeded;
+            double crafts = limited ? materialCrafts!.Value : craftsNeeded;
+            actions.Needed = craftsNeeded * steps;
+            actions.CraftsNeeded = craftsNeeded;
+            actions.Crafts = crafts;
+            actions.Value = crafts * steps;
+            return Eta.Of(actions.Value.Value * msPer, limited);
+        }
+        return Capped(neededActions);
+    }
+
+    /// <summary>Crafts needed for <paramref name="remaining"/> creations or products (from recipe stats).</summary>
+    private static double? CraftsFor(QueueEntry e, Unit unit, double remaining, object? stats)
+    {
+        if (unit == Unit.Creations) return Math.Ceiling(remaining);
+        if (SelectedItem(e) is not { } item) return null;
+        if (ProductPerAction(stats, item, e.Adapter!.Describe(e.Target!)) is not { } perAction || perAction <= 0) return null;
+        return Math.Ceiling(remaining / (perAction * StepsPerCraft(stats)));
     }
 
     private static Unit UnitOf(QueueEntry e)
@@ -321,10 +403,10 @@ internal static class Estimator
         switch (unit)
         {
             case Unit.Actions:
-                return e.Amount - (isCurrent ? e.ActionsDone : 0);
+                return e.Amount - (isCurrent ? e.ActionsDone : e.Carried?.ActionsDone ?? 0);
             case Unit.Creations or Unit.Gain or Unit.Spend:
                 if (isCurrent && e.Goal is { } g) return g.MaxProgress - g.CurrentProgress;
-                return e.Amount;
+                return e.Amount - (e.Carried?.GoalProgress ?? 0); // progress kept from a paused run
             case Unit.Own:
                 return Owned(e) is { } own ? e.Amount - own : null;
             case Unit.Remaining:
@@ -346,21 +428,25 @@ internal static class Estimator
         if (unit == Unit.Actions) return 1;
         if (unit == Unit.Creations) return 1 / StepsPerCraft(stats);
 
-        // 1. Live rate of the running entry.
-        int actions = e.ActionsDone - e.BaseActions;
-        if (isCurrent && actions >= MinLiveActions && e.BaseProgress is { } start && SafeProgress(e) is { } now && now > start)
-            return (now - start) / actions;
-        // 2. Measured on an earlier run.
-        if (Rates.Units(UnitsKey(e)) is { } learned) return learned;
-        // 3. The game's per-recipe stats.
+        // Quantities are a plain estimate from the recipe: its listed output and full ingredient cost,
+        // and step count, without doubling, preservation, step skipping or other chance bonuses. Measured rates are only a fallback
+        // for what the recipe doesn't describe.
+        // 1. The game's per-recipe stats.
         var item = SelectedItem(e);
-        return unit switch
+        double? fromRecipe = unit switch
         {
             Unit.Xp => Num(Prop(Prop(stats, "Experience"), "XpToAdd")) / StepsPerCraft(stats),
             Unit.Gain or Unit.Own => item != null ? ProductPerAction(stats, item, e.Adapter!.Describe(e.Target!)) : null,
             Unit.Spend or Unit.Remaining => item != null ? CostPerAction(stats, item) : null,
             _ => null,
         };
+        if (fromRecipe is > 0) return fromRecipe;
+        // 2. Live rate of the running entry.
+        int actions = e.ActionsDone - e.BaseActions;
+        if (isCurrent && actions >= MinLiveActions && e.BaseProgress is { } start && SafeProgress(e) is { } now && now > start)
+            return (now - start) / actions;
+        // 3. Measured on an earlier run.
+        return Rates.Units(UnitsKey(e));
     }
 
     private static double? MsPerAction(QueueEntry e, bool isCurrent, object? stats)
@@ -445,13 +531,17 @@ internal static class Estimator
         {
             var progress = ForecastProgress(t);
             if (t.IsComplete || progress is { } fp && fp.done >= fp.needed) { result.Add(new TaskNeed(t, progress, null, 0, true)); continue; }
-            double? perAction = null;
-            // 1. live, 2. measured before, 3. from the goal's definition and the recipe's stats
-            if (isCurrent && TaskProgress(t) is { } now && actions >= MinLiveActions && e.TaskBase != null
-                && e.TaskBase.TryGetValue(t, out var from) && now.done > from)
-                perAction = (now.done - from) / actions;
-            perAction ??= Rates.Units(TaskKey(e, t));
-            perAction ??= StaticTaskRate(e, t, stats);
+            // 1. from the goal's definition and the recipe's stats (plain: no doubling/preservation),
+            // 2. live, 3. measured before (only for goals the recipe can't describe)
+            double? perAction = StaticTaskRate(e, t, stats);
+            if (perAction is not > 0)
+            {
+                perAction = null;
+                if (isCurrent && TaskProgress(t) is { } now && actions >= MinLiveActions && e.TaskBase != null
+                    && e.TaskBase.TryGetValue(t, out var from) && now.done > from)
+                    perAction = (now.done - from) / actions;
+                perAction ??= Rates.Units(TaskKey(e, t));
+            }
             double? need = progress is { } p && perAction is { } r && r > 0 ? Math.Ceiling(Math.Max(0, p.needed - p.done) / r) : null;
             result.Add(new TaskNeed(t, progress, perAction, need, false));
         }
