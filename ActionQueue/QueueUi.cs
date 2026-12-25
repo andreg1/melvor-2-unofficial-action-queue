@@ -112,7 +112,7 @@ public sealed class QueueUi
         Layer = new CanvasLayer { Layer = 100, Name = "ActionQueueLayer" };
 
         // ---------------------------------------------------------------- toggle button
-        _toggle = new Button { Text = "Queue", TooltipText = "Action Queue (drag to move)", FocusMode = Control.FocusModeEnum.None };
+        _toggle = new Button { Text = "Queue", FocusMode = Control.FocusModeEnum.None };
         GameStyle.UseTheme(_toggle);
         if (GameStyle.Theme != null) GameStyle.Variation(_toggle, GameStyle.Button);
         else
@@ -206,11 +206,9 @@ public sealed class QueueUi
         header.AddChild(leftPad);
         header.AddChild(titleBox);
         header.AddChild(rightPad);
-        var close = GameStyle.Variation(new Button { Text = "X", FocusMode = Control.FocusModeEnum.None, TooltipText = "Close",
-            CustomMinimumSize = new Vector2(32, 32), SizeFlagsVertical = Control.SizeFlags.ShrinkCenter }, GameStyle.CloseButton);
+        var close = GameStyle.Variation(new Button { Text = "X", FocusMode = Control.FocusModeEnum.None, CustomMinimumSize = new Vector2(32, 32), SizeFlagsVertical = Control.SizeFlags.ShrinkCenter }, GameStyle.CloseButton);
         close.Pressed += () => SetPanelOpen(false);
-        _minimize = GameStyle.Variation(new Button { Text = "–", FocusMode = Control.FocusModeEnum.None, TooltipText = "Minimize",
-            CustomMinimumSize = new Vector2(32, 32), SizeFlagsVertical = Control.SizeFlags.ShrinkCenter }, GameStyle.SmallButton);
+        _minimize = GameStyle.Variation(new Button { Text = "–", FocusMode = Control.FocusModeEnum.None, CustomMinimumSize = new Vector2(32, 32), SizeFlagsVertical = Control.SizeFlags.ShrinkCenter }, GameStyle.SmallButton);
         _minimize.Pressed += () => SetMinimized(!_settings.Minimized);
         header.AddChild(_minimize);
         header.AddChild(close);
@@ -221,8 +219,7 @@ public sealed class QueueUi
         root.AddChild(_status);
 
         // Estimated time for the rest of the queue (shown in both full and minimized views).
-        _eta = new Label { AutowrapMode = TextServer.AutowrapMode.WordSmart, Visible = false,
-            TooltipText = "Estimated from each recipe's action time and your current items. The running entry uses its measured speed;\nentries that ran before use what was measured then. Later entries assume today's inventory." };
+        _eta = new Label { AutowrapMode = TextServer.AutowrapMode.WordSmart, Visible = false };
         _eta.MouseFilter = Control.MouseFilterEnum.Pass;
         _eta.AddThemeColorOverride("font_color", Muted);
         root.AddChild(_eta);
@@ -255,8 +252,7 @@ public sealed class QueueUi
         var stopRow = new HBoxContainer();
         stopRow.AddThemeConstantOverride("separation", 6);
         stopRow.AddChild(new Label { Text = "Stop Condition:" });
-        _stop = GameStyle.Variation(new OptionButton { FocusMode = Control.FocusModeEnum.None, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, ClipText = true,
-            TooltipText = "When should this entry end?" }, GameStyle.LightDropdown);
+        _stop = GameStyle.Variation(new OptionButton { FocusMode = Control.FocusModeEnum.None, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, ClipText = true }, GameStyle.LightDropdown);
         // Refresh the estimates in the list each time it opens (tasks and inventory change as you play).
         _stop.Pressed += UpdateStopEstimates;
         _stop.ItemSelected += _ => { ShowStopForm(); _settings.StopType = SelectedStop?.Key ?? "None"; SaveSettings(); };
@@ -270,8 +266,7 @@ public sealed class QueueUi
 
         var addRow = new HBoxContainer();
         addRow.AddThemeConstantOverride("separation", 6);
-        _add = GameStyle.Variation(new Button { Text = "Add to queue", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, FocusMode = Control.FocusModeEnum.None,
-            TooltipText = "Adds the skill/target picked above to the end of the queue. Doesn't interrupt anything." }, GameStyle.GreenButton);
+        _add = GameStyle.Variation(new Button { Text = "Add to queue", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, FocusMode = Control.FocusModeEnum.None }, GameStyle.GreenButton);
         _add.Pressed += AddPressed;
         addRow.AddChild(_add);
         root.AddChild(addRow);
@@ -301,15 +296,14 @@ public sealed class QueueUi
         _startPause = GameStyle.Variation(new Button { Text = "Start", CustomMinimumSize = new Vector2(90, 0), FocusMode = Control.FocusModeEnum.None }, GameStyle.Button);
         _startPause.Pressed += () => { if (_manager.Running) _manager.Pause(); else _manager.Start(); };
         footer.AddChild(_startPause);
-        _skip = GameStyle.Variation(new Button { Text = "Skip", FocusMode = Control.FocusModeEnum.None, TooltipText = "End the current entry and move to the next one." }, GameStyle.Button);
+        _skip = GameStyle.Variation(new Button { Text = "Skip", FocusMode = Control.FocusModeEnum.None }, GameStyle.Button);
         _skip.Pressed += () => _manager.Skip();
         footer.AddChild(_skip);
-        _loop = new CheckBox { Text = "Loop", FocusMode = Control.FocusModeEnum.None, TooltipText = "Go back to the first entry after the last one." };
+        _loop = new CheckBox { Text = "Loop", FocusMode = Control.FocusModeEnum.None };
         _loop.Toggled += on => _manager.SetLoop(on);
         footer.AddChild(_loop);
         footer.AddChild(new Control { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill });
-        _savedToggle = GameStyle.Variation(new Button { Text = "Saved…", FocusMode = Control.FocusModeEnum.None, ToggleMode = true,
-            TooltipText = "Save this queue for later, or load one you saved." }, GameStyle.Button);
+        _savedToggle = GameStyle.Variation(new Button { Text = "Saved…", FocusMode = Control.FocusModeEnum.None, ToggleMode = true }, GameStyle.Button);
         _savedToggle.Toggled += on => { _savedBox!.Visible = on; if (on) RefreshSavedList(); };
         footer.AddChild(_savedToggle);
         _clear = GameStyle.Variation(new Button { Text = "Clear", FocusMode = Control.FocusModeEnum.None }, GameStyle.CancelButton);
@@ -323,35 +317,25 @@ public sealed class QueueUi
         var saveRow = new HBoxContainer();
         saveRow.AddThemeConstantOverride("separation", 6);
         _saveName = new LineEdit { PlaceholderText = "Name for this queue…", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, MaxLength = 60 };
-        if (GameStyle.Dropdown() is { } nameBox)
-        {
-            _saveName.AddThemeStyleboxOverride("normal", nameBox);
-            _saveName.AddThemeStyleboxOverride("focus", new StyleBoxEmpty());
-        }
         _saveName.TextSubmitted += _ => SaveCurrentQueue();
         saveRow.AddChild(_saveName);
-        var saveButton = GameStyle.Variation(new Button { Text = "Save", FocusMode = Control.FocusModeEnum.None, CustomMinimumSize = new Vector2(80, 0),
-            TooltipText = "Save the current queue under this name (replaces a saved queue with the same name)." }, GameStyle.GreenButton);
+        var saveButton = GameStyle.Variation(new Button { Text = "Save", FocusMode = Control.FocusModeEnum.None, CustomMinimumSize = new Vector2(80, 0) }, GameStyle.GreenButton);
         saveButton.Pressed += SaveCurrentQueue;
         saveRow.AddChild(saveButton);
         _savedBox.AddChild(saveRow);
 
         var loadRow = new HBoxContainer();
         loadRow.AddThemeConstantOverride("separation", 6);
-        _savedList = GameStyle.Variation(new OptionButton { FocusMode = Control.FocusModeEnum.None, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, ClipText = true,
-            TooltipText = "Your saved queues (shared by all characters)." }, GameStyle.LightDropdown);
+        _savedList = GameStyle.Variation(new OptionButton { FocusMode = Control.FocusModeEnum.None, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, ClipText = true }, GameStyle.LightDropdown);
         _savedList.ItemSelected += idx => { _saveName.Text = _savedList.GetItemText((int)idx); DisarmDelete(); };
         loadRow.AddChild(_savedList);
-        var loadButton = GameStyle.Variation(new Button { Text = "Load", FocusMode = Control.FocusModeEnum.None,
-            TooltipText = "Replace the current queue with this one (stops the current queue)." }, GameStyle.Button);
+        var loadButton = GameStyle.Variation(new Button { Text = "Load", FocusMode = Control.FocusModeEnum.None }, GameStyle.Button);
         loadButton.Pressed += () => { if (SelectedSaved() is { } name) Flash(_manager.LoadSavedQueue(name, append: false)); };
         loadRow.AddChild(loadButton);
-        var appendButton = GameStyle.Variation(new Button { Text = "Append", FocusMode = Control.FocusModeEnum.None,
-            TooltipText = "Add this saved queue's entries to the end of the current queue." }, GameStyle.Button);
+        var appendButton = GameStyle.Variation(new Button { Text = "Append", FocusMode = Control.FocusModeEnum.None }, GameStyle.Button);
         appendButton.Pressed += () => { if (SelectedSaved() is { } name) Flash(_manager.LoadSavedQueue(name, append: true)); };
         loadRow.AddChild(appendButton);
-        _deleteSaved = GameStyle.Variation(new Button { Text = "Delete", FocusMode = Control.FocusModeEnum.None, CustomMinimumSize = new Vector2(84, 0),
-            TooltipText = "Delete this saved queue (click twice)." }, GameStyle.CancelButton);
+        _deleteSaved = GameStyle.Variation(new Button { Text = "Delete", FocusMode = Control.FocusModeEnum.None, CustomMinimumSize = new Vector2(84, 0) }, GameStyle.CancelButton);
         _deleteSaved.Pressed += DeleteSelectedSaved;
         loadRow.AddChild(_deleteSaved);
         _savedBox.AddChild(loadRow);
@@ -387,7 +371,6 @@ public sealed class QueueUi
         foreach (var c in _fullOnly) c.Visible = !min;
         _savedBox.Visible = !min && _savedToggle.ButtonPressed;
         _minimize.Text = min ? "+" : "–";
-        _minimize.TooltipText = min ? "Expand" : "Minimize";
         _panel.CustomMinimumSize = new Vector2(min ? 360 : PanelWidth, 0);
         _status.CustomMinimumSize = new Vector2(min ? 320 : PanelWidth - 40, 0);
         // Shrink to fit once the hidden parts are gone.
@@ -669,7 +652,8 @@ public sealed class QueueUi
         foreach (var n in names) _savedList.AddItem(n);
         if (names.Count == 0) { _savedList.AddItem("(no saved queues yet)"); _savedList.SetItemDisabled(0, true); }
         int idx = keep != null ? names.FindIndex(n => string.Equals(n, keep, StringComparison.CurrentCultureIgnoreCase)) : -1;
-        _savedList.Selected = names.Count == 0 ? -1 : Math.Max(0, idx);
+        // With no saved queues, show the "(no saved queues yet)" line rather than a blank box.
+        _savedList.Selected = Math.Max(0, idx);
         DisarmDelete();
     }
 
@@ -1047,7 +1031,7 @@ public sealed class QueueUi
 
     private static Button SmallButton(string text, string tooltip, Action onPressed)
     {
-        var b = GameStyle.Variation(new Button { Text = text, TooltipText = tooltip, CustomMinimumSize = new Vector2(30, 30), FocusMode = Control.FocusModeEnum.None,
+        var b = GameStyle.Variation(new Button { Text = text, CustomMinimumSize = new Vector2(30, 30), FocusMode = Control.FocusModeEnum.None,
             SizeFlagsVertical = Control.SizeFlags.ShrinkCenter }, text == "x" ? GameStyle.CloseButton : GameStyle.SmallButton);
         b.Pressed += onPressed;
         return b;

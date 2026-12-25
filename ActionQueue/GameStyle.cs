@@ -96,6 +96,34 @@ internal static class GameStyle
     /// <summary>Dark, gold-edged box the game uses for dropdowns (text boxes and lists here).</summary>
     public static StyleBox? Dropdown(float h = 8, float v = 4) => Copy(DropdownPath, h, v);
 
+    /// <summary>A style box from the game theme (e.g. "panel"/"PopupMenu"), copied; null if absent.</summary>
+    public static StyleBox? ThemeBox(string name, string type)
+        => ThemeWith(t => t.HasStylebox(name, type)) is { } t ? t.GetStylebox(name, type).Duplicate() as StyleBox : null;
+
+    /// <summary>An icon from the game theme (e.g. "arrow"/"OptionButton"); null if absent.</summary>
+    public static Texture2D? ThemeIcon(string name, string type)
+        => ThemeWith(t => t.HasIcon(name, type))?.GetIcon(name, type);
+
+    /// <summary>A colour from the game theme; null if absent.</summary>
+    public static Color? ThemeColor(string name, string type)
+        => ThemeWith(t => t.HasColor(name, type)) is { } t ? t.GetColor(name, type) : null;
+
+    /// <summary>
+    /// Same lookup order as the game's own controls: its theme, then the project theme, then the
+    /// engine's default theme (which supplies e.g. the dropdown arrow and menu boxes it doesn't override).
+    /// </summary>
+    private static Theme? ThemeWith(Func<Theme, bool> has)
+    {
+        foreach (var t in new[] { Theme, SafeTheme(ThemeDB.GetProjectTheme), SafeTheme(ThemeDB.GetDefaultTheme) })
+            if (t != null && has(t)) return t;
+        return null;
+    }
+
+    private static Theme? SafeTheme(Func<Theme> get)
+    {
+        try { return get(); } catch (Exception) { return null; }
+    }
+
     /// <summary>The dark, chipped-edge box the game's own text tooltips use.</summary>
     public static StyleBox? Tooltip() => Copy(TooltipPath, 16, 12);
 

@@ -60,21 +60,19 @@ public sealed class SearchDropdown
         _edit = new LineEdit
         {
             PlaceholderText = placeholder,
-            TooltipText = tooltip,
             SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
             SelectAllOnFocus = true,
             ClearButtonEnabled = false,
             CaretBlink = true,
         };
-        if (GameStyle.Dropdown() is { } editBox)
-        {
-            _edit.AddThemeStyleboxOverride("normal", editBox);
-            _edit.AddThemeStyleboxOverride("focus", new StyleBoxEmpty());
-            _edit.AddThemeStyleboxOverride("read_only", editBox);
-        }
+        // No style override: the game theme's own text box look (same as its Quantity/Count boxes).
         Root.AddChild(_edit);
 
-        _arrow = GameStyle.Variation(new Button { Text = "v", FocusMode = Control.FocusModeEnum.None, TooltipText = "Show all", CustomMinimumSize = new Vector2(30, 0) }, GameStyle.SmallButton);
+        // The game's own dropdown arrow, drawn as a plain icon (like the arrow on its option buttons).
+        _arrow = new Button { FocusMode = Control.FocusModeEnum.None, Flat = true,
+            CustomMinimumSize = new Vector2(24, 0), IconAlignment = HorizontalAlignment.Center };
+        if (GameStyle.ThemeIcon("arrow", "OptionButton") is { } arrowIcon) _arrow.Icon = arrowIcon;
+        else _arrow.Text = "v";
         _arrow.Pressed += () =>
         {
             if (_popup!.Visible) Close(revert: true);
@@ -94,7 +92,8 @@ public sealed class SearchDropdown
 
         _popup = new PanelContainer { Visible = false, TopLevel = true, ZIndex = 10 };
         GameStyle.UseTheme(_popup); // the list lives on the overlay layer, outside the panel's theme
-        var box = GameStyle.Dropdown(6, 6);
+        // Same look as the game's own dropdown menus (e.g. the Stop Condition list).
+        var box = GameStyle.ThemeBox("panel", "PopupMenu") ?? GameStyle.Dropdown(6, 6);
         if (box == null)
         {
             var flat = new StyleBoxFlat { BgColor = new Color(0.08f, 0.09f, 0.11f, 0.98f), BorderColor = new Color(0.95f, 0.75f, 0.30f, 0.7f) };
@@ -104,9 +103,19 @@ public sealed class SearchDropdown
             box = flat;
         }
         _popup.AddThemeStyleboxOverride("panel", box);
-        // ItemList's own background would hide the gold-edged box; let it show through.
+        // ItemList's own background would hide the menu box; let it show through, and use the menu's
+        // hover highlight and text colours for rows.
         _list.AddThemeStyleboxOverride("panel", new StyleBoxEmpty());
-        _list.AddThemeColorOverride("font_hovered_color", GameStyle.Gold);
+        _list.AddThemeStyleboxOverride("cursor", new StyleBoxEmpty());
+        _list.AddThemeStyleboxOverride("cursor_unfocused", new StyleBoxEmpty());
+        if (GameStyle.ThemeBox("hover", "PopupMenu") is { } hover)
+        {
+            foreach (var name in new[] { "hovered", "selected", "selected_focus", "hovered_selected", "hovered_selected_focus" })
+                _list.AddThemeStyleboxOverride(name, hover);
+        }
+        if (GameStyle.ThemeColor("font_color", "PopupMenu") is { } fontColor) _list.AddThemeColorOverride("font_color", fontColor);
+        _list.AddThemeColorOverride("font_hovered_color", GameStyle.ThemeColor("font_hover_color", "PopupMenu") ?? GameStyle.Gold);
+        if (GameStyle.ThemeColor("font_hover_color", "PopupMenu") is { } selColor) _list.AddThemeColorOverride("font_selected_color", selColor);
         _popup.AddChild(_list);
 
         _edit.TextChanged += text => { if (!_suppressTextChanged) Open(filter: text); };
@@ -178,7 +187,9 @@ public sealed class SearchDropdown
         float height = Math.Clamp(_visible.Count * rowHeight + 10, 40, 340);
         float below = screen.Y - rect.End.Y;
         bool openUp = below < height && rect.Position.Y > below;
-        _list.CustomMinimumSize = new Vector2(Math.Max(rect.Size.X, 260) - 8, height - 8);
+        // Fit the list inside the menu box's own margins.
+        var margins = _popup.GetThemeStylebox("panel")?.GetMinimumSize() ?? new Vector2(8, 8);
+        _list.CustomMinimumSize = new Vector2(Math.Max(rect.Size.X, 260) - margins.X, Math.Max(20, height - margins.Y));
         _popup.Size = new Vector2(Math.Max(rect.Size.X, 260), height);
         _popup.GlobalPosition = openUp ? new Vector2(rect.Position.X, rect.Position.Y - height) : new Vector2(rect.Position.X, rect.End.Y);
     }
