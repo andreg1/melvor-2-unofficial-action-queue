@@ -252,6 +252,8 @@ public sealed class QueueUi
         stopRow.AddChild(new Label { Text = "Stop Condition:" });
         _stop = GameStyle.Variation(new OptionButton { FocusMode = Control.FocusModeEnum.None, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, ClipText = true,
             TooltipText = "When should this entry end?" }, GameStyle.LightDropdown);
+        // Refresh the estimates in the list each time it opens (tasks and inventory change as you play).
+        _stop.Pressed += UpdateStopEstimates;
         _stop.ItemSelected += _ => { ShowStopForm(); _settings.StopType = SelectedStop?.Key ?? "None"; SaveSettings(); };
         stopRow.AddChild(_stop);
         root.AddChild(stopRow);
@@ -440,6 +442,7 @@ public sealed class QueueUi
         }
         _stopEntries.Add(new StopEntry("Minutes", "Time (minutes)", StopKind.Minutes, null));
         foreach (var e in _stopEntries) _stop.AddItem(e.Label);
+        UpdateStopEstimates();
 
         int idx = _stopEntries.FindIndex(e => e.Key == wantedKey);
         _stop.Selected = Math.Max(0, idx);
@@ -448,6 +451,31 @@ public sealed class QueueUi
             if (!StopOptions.Apply(option, v.amount, v.itemId)) StopOptions.Apply(option, v.amount, null);
         }
         ShowStopForm();
+    }
+
+    /// <summary>
+    /// Adds "· ~2h 10m" to the stop conditions that need no amount (None, the mastery task stops):
+    /// how long the picked recipe would run with that stop if started now.
+    /// </summary>
+    private void UpdateStopEstimates()
+    {
+        var comp = SelectedComponent;
+        var target = SelectedTarget;
+        for (int i = 0; i < _stopEntries.Count && i < _stop.ItemCount; i++)
+        {
+            var entry = _stopEntries[i];
+            string text = entry.Label;
+            if (comp != null && target != null && entry.Kind is StopKind.UntilStopped or StopKind.MasteryTask or StopKind.MasteryTasks)
+            {
+                Eta? eta = null;
+                try { eta = _manager.PreviewEta(comp, target, new StopChoice(entry.Kind, 0, null, null, null)); }
+                catch (Exception) { /* best effort */ }
+                if (eta is { Kind: EtaKind.Known } known)
+                    text += entry.Kind == StopKind.UntilStopped ? $"  ·  {known.Short()} until out of materials"
+                        : known.Limited ? $"  ·  {known.Short()}, then out of materials" : $"  ·  {known.Short()}";
+            }
+            if (_stop.GetItemText(i) != text) _stop.SetItemText(i, text);
+        }
     }
 
     /// <summary>Shows the settings for the selected stop condition: the game's own form, or a number box.</summary>

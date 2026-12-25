@@ -6,6 +6,7 @@ using System.Linq;
 using System.Reflection;
 using System.Text.Json;
 using GamesByMalcs.Melvor2.Components.Actions;
+using GamesByMalcs.Melvor2.Components.Statistics;
 using GamesByMalcs.Melvor2.Components.ActionUntilX;
 using GamesByMalcs.Melvor2.Components.MasteryGuild;
 using GamesByMalcs.Melvor2.Data.Items;
@@ -521,6 +522,14 @@ internal static class Estimator
     private static double? StaticTaskRate(QueueEntry e, ActiveMasteryGuildTask t, object? stats)
     {
         var recipe = e.Adapter!.Describe(e.Target!);
+        // Lifetime-statistic tasks ("Gain 200,000 Water Runes from Runecrafting"): no Goal, only a
+        // condition whose progress is a 0..1 fraction of the statistic's target value.
+        if (t.Task.Goal == null && ItemStatCondition(t.ConditionGoal) is { } stat)
+        {
+            if (stat.Statistic is not ItemGainedStatistic gained || stat.Value <= 0) return null;
+            if (gained.Component is { } source && !ReferenceEquals(source, e.Component)) return null;
+            return ProductPerAction(stats, stat.Item, recipe) is { } perAction ? perAction / stat.Value : null;
+        }
         switch (t.Task.Goal)
         {
             case GainItemGoal gain:
@@ -538,6 +547,8 @@ internal static class Estimator
         bool byQuantity = Prop(t.Task.Goal, "UseOutputQuantity") is not false;
         return byQuantity && MainProduct(stats, recipe) is { } made ? made.perAction : 1 / StepsPerCraft(stats);
     }
+
+    private static ItemStatisticCondition? ItemStatCondition(object? condition) => condition as ItemStatisticCondition;
 
     private static (Item item, double perAction)? MainProduct(object? stats, object? recipe)
     {

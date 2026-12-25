@@ -165,22 +165,42 @@ public sealed class QueueManager
             if (_game == null) return "No save loaded.";
             var adapter = Adapters.For(component);
             if (adapter == null) return $"{component.Entity.DisplayName.Text} isn't supported by the queue yet.";
-            var entry = new QueueEntry
-            {
-                EntityId = component.Entity.Id,
-                ComponentId = component.Id,
-                TargetKey = adapter.GetKey(target),
-                Label = BuildLabel(component, adapter, target),
-                Kind = stop.Kind,
-                Amount = stop.Amount,
-                OptionType = stop.OptionType,
-                ItemId = stop.ItemId,
-                StopLabel = stop.Label,
-            };
-            Resolve(entry);
+            var entry = CreateEntry(component, adapter, target, stop);
             _entries.Add(entry);
             Changed();
             return $"Added: {entry.Label}";
+        }
+    }
+
+    private QueueEntry CreateEntry(ActionComponent component, IActionAdapter adapter, object target, StopChoice stop)
+    {
+        var entry = new QueueEntry
+        {
+            EntityId = component.Entity.Id,
+            ComponentId = component.Id,
+            TargetKey = adapter.GetKey(target),
+            Label = BuildLabel(component, adapter, target),
+            Kind = stop.Kind,
+            Amount = stop.Amount,
+            OptionType = stop.OptionType,
+            ItemId = stop.ItemId,
+            StopLabel = stop.Label,
+        };
+        Resolve(entry);
+        return entry;
+    }
+
+    /// <summary>
+    /// How long <paramref name="target"/> would take with this stop if started now (not added to the
+    /// queue). Used to show estimates in the stop-condition picker. Main thread only.
+    /// </summary>
+    public Eta? PreviewEta(ActionComponent component, object target, StopChoice stop)
+    {
+        lock (Sync)
+        {
+            if (_game == null || Adapters.For(component) is not { } adapter) return null;
+            var entry = CreateEntry(component, adapter, target, stop);
+            return entry.IsResolved ? Estimator.For(entry, isCurrent: false) : null;
         }
     }
 
