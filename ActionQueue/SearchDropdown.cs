@@ -15,7 +15,8 @@ namespace ActionQueue;
 /// </summary>
 public sealed class SearchDropdown
 {
-    private sealed record Entry(string Label, Texture2D? Icon, bool Dimmed);
+    /// <param name="Found">Completion Log state of the item's product: check (true), cross (false), none (null).</param>
+    private sealed record Entry(string Label, Texture2D? Icon, bool Dimmed, bool? Found = null);
 
     private readonly List<Entry> _items = new();
     private readonly List<int> _visible = new(); // list row -> item index
@@ -38,6 +39,22 @@ public sealed class SearchDropdown
     public event Action? AboutToPopup;
 
     public int ItemCount => _items.Count;
+
+    /// <summary>
+    /// Search-box mode: the text box only holds the search, and picking an item doesn't replace it, so
+    /// several items from one search ("dawnsteel") can be picked one after another. The choice is
+    /// shown by the icon and read from <see cref="Selected"/>/<see cref="SelectedLabel"/>.
+    /// </summary>
+    public bool KeepQuery { get; set; }
+
+    public string? SelectedLabel => _selected >= 0 ? _items[_selected].Label : null;
+
+    /// <summary>Empties the search box (e.g. when switching skill).</summary>
+    public void ClearQuery()
+    {
+        SetText("");
+        if (_popup.Visible) Filter("");
+    }
 
     public SearchDropdown(Node overlayParent, string placeholder, string tooltip)
     {
@@ -76,7 +93,7 @@ public sealed class SearchDropdown
         _arrow.Pressed += () =>
         {
             if (_popup!.Visible) Close(revert: true);
-            else { _edit.GrabFocus(); Open(filter: ""); }
+            else { _edit.GrabFocus(); Open(filter: OpenFilter); }
         };
         Root.AddChild(_arrow);
 
@@ -89,6 +106,9 @@ public sealed class SearchDropdown
             SizeFlagsVertical = Control.SizeFlags.ExpandFill,
         };
         _list.ItemClicked += (index, _, button) => { if (button == (long)MouseButton.Left) Choose((int)index); };
+        // Completion check/cross at the right end of each row (ItemList has one icon per row).
+        _list.Draw += DrawFoundMarks;
+        _list.GetVScrollBar().ValueChanged += _ => _list.QueueRedraw();
 
         _popup = new PanelContainer { Visible = false, TopLevel = true, ZIndex = 10 };
         GameStyle.UseTheme(_popup); // the list lives on the overlay layer, outside the panel's theme
@@ -119,7 +139,7 @@ public sealed class SearchDropdown
         _popup.AddChild(_list);
 
         _edit.TextChanged += text => { if (!_suppressTextChanged) Open(filter: text); };
-        _edit.FocusEntered += () => Open(filter: "");
+        _edit.FocusEntered += () => Open(filter: OpenFilter);
         _edit.FocusExited += () => Callable.From(() => { if (!_edit.HasFocus()) Close(revert: true); }).CallDeferred();
         _edit.GuiInput += OnKey;
     }
@@ -130,13 +150,13 @@ public sealed class SearchDropdown
     {
         _items.Clear();
         _selected = -1;
-        SetText("");
+        if (!KeepQuery) SetText("");
         if (_popup.Visible) Filter(_edit.Text);
     }
 
     public void AddItem(string label, bool dimmed = false) => _items.Add(new Entry(label, null, dimmed));
 
-    public void AddIconItem(Texture2D? icon, string label, bool dimmed = false) => _items.Add(new Entry(label, icon, dimmed));
+    public void AddIconItem(Texture2D? icon, string label, bool dimmed = false, bool? found = null) => _items.Add(new Entry(label, icon, dimmed, found));
 
     public int Selected
     {
@@ -144,7 +164,7 @@ public sealed class SearchDropdown
         set
         {
             _selected = value >= 0 && value < _items.Count ? value : -1;
-            SetText(_selected >= 0 ? _items[_selected].Label : "");
+            if (!KeepQuery) SetText(_selected >= 0 ? _items[_selected].Label : "");
             _icon.Texture = _selected >= 0 ? _items[_selected].Icon : null;
         }
     }
@@ -153,10 +173,13 @@ public sealed class SearchDropdown
     {
         if (!_popup.Visible) return;
         _popup.Visible = false;
-        if (revert && !_choseSinceOpen) Selected = _selected; // restore text of the current choice
+        if (revert && !_choseSinceOpen && !KeepQuery) Selected = _selected; // restore text of the current choice
     }
 
     // ------------------------------------------------------------------ behaviour
+
+    /// <summary>What the list shows when it opens: everything, or (search-box mode) the current search.</summary>
+    private string OpenFilter => KeepQuery ? _edit.Text : "";
 
     private void SetText(string text)
     {
@@ -206,7 +229,12 @@ public sealed class SearchDropdown
         for (int i = 0; i < _items.Count; i++)
         {
             string label = _items[i].Label;
-            if (!words.All(w => label.Contains(w, StringComparison.OrdinalIgnoreCase))) continue;
+            bool? found = _items[i].Found;
+            // "new" lists products not in the Completion Log yet, "found" the ones that are.
+            bool Matches(string w) => label.Contains(w, StringComparison.OrdinalIgnoreCase)
+                || (found == false && w.Equals("new", StringComparison.OrdinalIgnoreCase))
+                || (found == true && w.Equals("found", StringComparison.OrdinalIgnoreCase));
+            if (!words.All(Matches)) continue;
             int rank = query.Length == 0 ? 0
                 : label.StartsWith(query, StringComparison.OrdinalIgnoreCase) ? 0
                 : label.Split(' ', '(', '-').Any(part => part.StartsWith(words[0], StringComparison.OrdinalIgnoreCase)) ? 1
@@ -231,10 +259,31 @@ public sealed class SearchDropdown
             _list.SetItemSelectable(row, false);
         }
 
-        // Highlight the current choice when browsing, otherwise the best match.
-        int highlight = query.Length == 0 ? Math.Max(0, _visible.IndexOf(_selected)) : 0;
+        // Highlight the current choice when browsing (or when it's in this search's results), otherwise the best match.
+        int highlight = query.Length == 0 || (KeepQuery && _visible.Contains(_selected)) ? Math.Max(0, _visible.IndexOf(_selected)) : 0;
         if (_visible.Count > 0) { _list.Select(highlight); _list.EnsureCurrentIsVisible(); }
         if (_popup.Visible) Place();
+    }
+
+    private void DrawFoundMarks()
+    {
+        var check = GameStyle.FoundIcon;
+        var cross = GameStyle.NotFoundIcon;
+        if (check == null && cross == null) return;
+        const float size = 16;
+        float scroll = (float)_list.GetVScrollBar().Value;
+        float width = _list.Size.X - (_list.GetVScrollBar().Visible ? _list.GetVScrollBar().Size.X : 0);
+        for (int row = 0; row < _visible.Count && row < _list.ItemCount; row++)
+        {
+            if (_items[_visible[row]].Found is not { } found || (found ? check : cross) is not { } tex) continue;
+            var rect = _list.GetItemRect(row);
+            // Item rects are in content space; check against the list in case they already include the scroll.
+            float top = rect.Position.Y - scroll;
+            if (_list.GetItemAtPosition(new Vector2(rect.Position.X + 4, top + rect.Size.Y / 2), true) != row) top = rect.Position.Y;
+            float y = top + (rect.Size.Y - size) / 2;
+            if (y + size < 0 || y > _list.Size.Y) continue; // scrolled out of view
+            _list.DrawTextureRect(tex, new Rect2(width - size - 10, y, size, size), tile: false);
+        }
     }
 
     private void Choose(int row)
@@ -252,7 +301,7 @@ public sealed class SearchDropdown
     {
         if (ev is InputEventMouseButton { Pressed: true, ButtonIndex: MouseButton.Left } && !_popup.Visible && _edit.HasFocus())
         {
-            Open(filter: "");
+            Open(filter: OpenFilter);
             return;
         }
         if (ev is not InputEventKey { Pressed: true } key) return;
@@ -260,7 +309,7 @@ public sealed class SearchDropdown
         switch (key.Keycode)
         {
             case Key.Down:
-                if (!_popup.Visible) Open(filter: "");
+                if (!_popup.Visible) Open(filter: OpenFilter);
                 else if (_visible.Count > 0) { _list.Select(Math.Min(current + 1, _visible.Count - 1)); _list.EnsureCurrentIsVisible(); }
                 _edit.AcceptEvent();
                 break;

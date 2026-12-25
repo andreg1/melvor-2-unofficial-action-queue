@@ -288,7 +288,15 @@ public sealed class QueueEntry
                 string label = StopLabel ?? OptionType ?? "stop condition";
                 if (!active) return Carried?.GoalProgress is { } cg ? $"{label}  ({cg:N0}/{Amount:N0})" : label;
                 if (_goal != null) return $"{label}  ({_goal.CurrentProgress:N0}/{_goal.MaxProgress:N0})";
-                if (_condition != null) return $"{label}  ({Math.Clamp(_condition.ProgressPercent, 0, 1):P0})";
+                if (_condition != null)
+                {
+                    // Owned / remaining: the real count reads better than the game's "% since this run started".
+                    if (OwnedNow() is { } have)
+                        return OptionType?.Contains("Remaining") == true
+                            ? $"{label}  ({have:N0} left)"
+                            : $"{label}  ({have:N0}/{Amount:N0})";
+                    return $"{label}  ({Math.Clamp(_condition.ProgressPercent, 0, 1):P0})";
+                }
                 return label;
             case StopKind.MasteryUnlock:
                 return active && _masteryBonus != null
@@ -311,6 +319,20 @@ public sealed class QueueEntry
         => Component != null && MasteryStops.Guild(Component) is { } guild
             ? MasteryStops.UnlockLabel(guild, bonus)
             : bonus.DisplayName.Text;
+
+    /// <summary>How many of the stop option's item/currency there are now (owned/remaining stops), or null.</summary>
+    private double? OwnedNow()
+    {
+        if (Component is not IInventoryWalletComponent inv || EstimateOption is not ItemCurrencyQuantityStopOption q)
+            return null;
+        try
+        {
+            if (q.IsItemSelected) return inv.Inventory.GetQuantity(q.SelectedItem);
+            if (q.IsCurrencySelected) return inv.Wallet.GetQuantity(q.SelectedCurrency);
+        }
+        catch (Exception) { }
+        return null;
+    }
 
     public SavedEntry ToSaved() => new()
     {

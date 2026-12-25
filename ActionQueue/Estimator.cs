@@ -624,6 +624,8 @@ internal static class Estimator
         {
             case GainItemGoal gain:
                 return ProductPerAction(stats, gain.Item, recipe);
+            case GamesByMalcs.Melvor2.Entities.Mining.Goals.MineRockGoal:
+                return 1 / StepsPerCraft(stats); // "Break N rocks": one break per StepsPerCraft hits
             case GainItemValueGoal value:
                 // "Create N gold worth of products": product quantity x sell price.
                 if (MainProduct(stats, recipe) is not { } main) return null;
@@ -639,6 +641,13 @@ internal static class Estimator
     }
 
     private static ItemStatisticCondition? ItemStatCondition(object? condition) => condition as ItemStatisticCondition;
+
+    /// <summary>The item a target mainly makes (recipe product, logs, ore...), or null (e.g. agility).</summary>
+    public static Item? ProductItem(IActionAdapter adapter, object target)
+    {
+        try { return MainProduct(Stats(target), adapter.Describe(target))?.item; }
+        catch (Exception) { return null; }
+    }
 
     private static (Item item, double perAction)? MainProduct(object? stats, object? recipe)
     {
@@ -687,8 +696,17 @@ internal static class Estimator
     private static double StepsPerCraft(object? stats)
     {
         if (stats == null) return 1;
-        if (stats.GetType().Name.StartsWith("Woodcutting", StringComparison.Ordinal))
+        string type = stats.GetType().Name;
+        if (type.StartsWith("Woodcutting", StringComparison.Ordinal))
             return Math.Max(1, Num(Prop(stats, "MaxHealth")) ?? 1);
+        if (type.StartsWith("Mining", StringComparison.Ordinal))
+        {
+            // Each hit adds RockBreakChance to the rock's progress; it breaks (and gives ore and XP) at
+            // 1, then restarts from MinimumProspecting. Plain estimate: no lucky early breaks.
+            double perHit = Num(Prop(stats, "RockBreakChance")) ?? 0;
+            double start = Num(Prop(stats, "MinimumProspecting")) ?? 0;
+            return perHit > 0 ? Math.Max(1, Math.Ceiling((0.9999 - Math.Clamp(start, 0, 0.9999)) / perHit)) : 1;
+        }
         return Math.Max(1, Num(Prop(stats, "Steps")) ?? 1);
     }
 

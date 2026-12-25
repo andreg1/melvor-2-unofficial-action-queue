@@ -62,7 +62,33 @@ public sealed class QueueManager
     public int Revision { get; private set; }
 
     /// <summary>The entry the queue is on or will start with next (for estimates).</summary>
-    public int NextIndex => CurrentIndex >= 0 ? CurrentIndex : _startAt >= 0 ? _startAt : 0;
+    /// <summary>Where the queue is or goes next: the running entry, else the chosen start, else the paused entry, else the top.</summary>
+    public int NextIndex => Running && CurrentIndex >= 0 ? CurrentIndex : _startAt >= 0 ? _startAt : CurrentIndex >= 0 ? CurrentIndex : 0;
+
+    /// <summary>The entry picked to run next (clicked row), or -1.</summary>
+    public int StartAt => _startAt;
+
+    /// <summary>
+    /// Picks the entry Start begins with (stopped/paused), or the one to run after the current entry
+    /// (running; the current entry isn't interrupted). Clicking the running entry clears the choice.
+    /// </summary>
+    public string SetStartAt(int index)
+    {
+        lock (Sync)
+        {
+            if (index < 0 || index >= _entries.Count) return "";
+            string label = $"{index + 1}. {_entries[index].Label}";
+            if (Running && index == CurrentIndex)
+            {
+                _startAt = -1;
+                Touch();
+                return "The queue carries on in order.";
+            }
+            _startAt = index;
+            Touch();
+            return Running ? $"Next after the current entry: {label}" : $"Start will begin at {label}";
+        }
+    }
 
     public QueueEntry? Current => CurrentIndex >= 0 && CurrentIndex < _entries.Count ? _entries[CurrentIndex] : null;
 
@@ -158,7 +184,11 @@ public sealed class QueueManager
     }
 
     /// <summary>Adds any target (e.g. picked from the list) without touching what is running.</summary>
-    public string AddTarget(ActionComponent component, object target, StopChoice stop)
+    /// <param name="atStart">
+    /// Put it where the queue goes next instead of at the end: right after the running entry (so it
+    /// runs next without interrupting), or, when paused/stopped, where Start will begin.
+    /// </param>
+    public string AddTarget(ActionComponent component, object target, StopChoice stop, bool atStart = false)
     {
         lock (Sync)
         {
@@ -166,9 +196,22 @@ public sealed class QueueManager
             var adapter = Adapters.For(component);
             if (adapter == null) return $"{component.Entity.DisplayName.Text} isn't supported by the queue yet.";
             var entry = CreateEntry(component, adapter, target, stop);
-            _entries.Add(entry);
+            if (!atStart || _entries.Count == 0)
+            {
+                _entries.Add(entry);
+                Changed();
+                return $"Added to the end: {entry.Label}";
+            }
+
+            bool runningEntry = Running && CurrentIndex >= 0;
+            int index = Math.Clamp(runningEntry ? CurrentIndex + 1 : NextIndex, 0, _entries.Count);
+            _entries.Insert(index, entry);
+            if (CurrentIndex >= index) CurrentIndex++;
+            if (_lastRun is { } run && run.CurrentIndex >= index) run.CurrentIndex++;
+            if (runningEntry) { if (_startAt >= index) _startAt++; }
+            else _startAt = index; // Start begins with the new entry (a paused entry follows, keeping its progress)
             Changed();
-            return $"Added: {entry.Label}";
+            return runningEntry ? $"Added next (after the current entry): {entry.Label}" : $"Added to the start: {entry.Label}";
         }
     }
 
@@ -194,6 +237,17 @@ public sealed class QueueManager
     /// How long <paramref name="target"/> would take with this stop if started now (not added to the
     /// queue). Used to show estimates in the stop-condition picker. Main thread only.
     /// </summary>
+    /// <summary>The recipe's mastery tasks with progress and estimates, for the picker (not queued). Main thread only.</summary>
+    public List<TaskLine> PreviewTasks(ActionComponent component, object target, StopKind kind)
+    {
+        lock (Sync)
+        {
+            if (_game == null || Adapters.For(component) is not { } adapter) return new();
+            var entry = CreateEntry(component, adapter, target, new StopChoice(kind, 0, null, null, null));
+            return entry.IsResolved ? Estimator.TaskBreakdown(entry, isCurrent: false) : new();
+        }
+    }
+
     public Eta? PreviewEta(ActionComponent component, object target, StopChoice stop)
     {
         lock (Sync)
@@ -253,6 +307,7 @@ public sealed class QueueManager
             Running = false;
             _resumePending = false;
             KeepOrPassCurrent();
+            StopCurrentAction(); // progress was kept above
             Current?.EndRun();
             Status = reason;
             // Kept progress reaches the queue file with the next game save (like the run snapshot),
@@ -315,6 +370,7 @@ public sealed class QueueManager
     {
         lock (Sync)
         {
+            if (Running) StopCurrentAction();
             foreach (var e in _entries) e.EndRun();
             _entries.Clear();
             CurrentIndex = -1; _startAt = -1;
@@ -377,6 +433,7 @@ public sealed class QueueManager
             if (_game == null) return "No save loaded.";
             if (!append)
             {
+                if (Running) StopCurrentAction();
                 foreach (var e in _entries) e.EndRun();
                 _entries.Clear();
                 CurrentIndex = -1; _startAt = -1;
@@ -404,6 +461,13 @@ public sealed class QueueManager
         false => $"No saved queue called \"{name}\".",
         null => "Couldn't write the saved queues file (see log).",
     };
+
+    /// <summary>Stopping the queue stops what it was doing in the game too (not an action the player started).</summary>
+    private void StopCurrentAction()
+    {
+        try { if (Current is { IsRunning: true } running) running.Component!.TryStop(force: true); }
+        catch (Exception e) { ModEntry.LogError($"Couldn't stop {Current?.Label}: {e.Message}"); }
+    }
 
     /// <summary>
     /// On pause: keep the current entry's progress, or, if it has just met its stop condition (the

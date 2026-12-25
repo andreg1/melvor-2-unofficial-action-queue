@@ -53,6 +53,10 @@ A **Queue** button appears in the bottom-left corner. Drag it to move it, and cl
    - Locked recipes are shown as "(locked)" and can still be queued. The queue skips them until they unlock.
    - Anything the game is still hiding from you is left out of the list.
    - Crafting skills preselect the recipe you have selected in the game.
+   - The recipe box is a search box: what you type stays after you pick, so you can type
+     "dawnsteel" once and add each Dawnsteel item in turn. The Add button names the picked recipe.
+   - Each recipe shows the game's Completion Log mark for its product: a check if you've found it,
+     a cross if not. Type "new" to list only the ones you haven't found ("dawnsteel new"), or "found".
 2. Choose a **Stop Condition**. These are the game's own options, set up with the game's own
    item and quantity controls:
    - **Artisan skills, Cooking, Herblore:** exactly the list from the game's crafting page.
@@ -66,16 +70,22 @@ A **Queue** button appears in the bottom-left corner. Drag it to move it, and cl
      - **Next Mastery Task** runs until any one unfinished Mastery Guild task for this recipe completes.
      - **Recipe Mastery Tasks** runs until every Mastery Guild task that mentions this recipe or
        its products is complete.
+     - Picking either one shows the recipe's tasks under the Stop Condition, with progress and estimates.
      - Both only appear when the recipe has such tasks. (Entries added with the old
        "Next Mastery Unlock" option still work.)
-   - The list shows how long **None** and the mastery options would take if started now.
-3. Press **Add to queue**. Repeat for as many entries as you want, then press **Start**. If the first
+   - The list shows how long **None** would run (until out of materials) if started now.
+3. Press **Add to end** or **Add to start** (the picked recipe is named just above them).
+   Add to start puts the entry where the queue goes next: right after the running entry, so it runs
+   next without interrupting, or first when the queue is stopped. Repeat for as many entries as you want, then press **Start**. If the first
    entry is the action that's already running, it carries on without restarting.
 
 The queue uses the game's own goal and condition objects to decide when an entry is done.
 The panel shows live progress for the running entry, such as `(1,234/50,000)`.
 
 Entry controls:
+- **Click a row** to choose where the queue goes: when stopped or paused, Start begins at the
+  highlighted row; while running, the clicked row runs next (marked "next") and the current entry
+  isn't interrupted. Click the running entry to go back to normal order.
 - `^` and `v` reorder entries.
 - `x` removes an entry.
 
@@ -92,6 +102,7 @@ Footer controls:
 
 How the queue behaves:
 - If an entry can't start (missing materials, level too low), the queue skips it and shows why.
+- **Pause** (and Clear, or loading a saved queue over it) also stops what the queue was doing in the game.
 - If you start a different action by hand, the queue pauses and won't fight you.
 - Pausing keeps the current entry's counted progress (actions, minutes, or goals like Products
   Gained), so pressing Start carries on from e.g. 616/4,800 instead of starting over.

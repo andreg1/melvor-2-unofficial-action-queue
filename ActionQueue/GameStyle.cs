@@ -130,6 +130,10 @@ internal static class GameStyle
     /// <summary>The thin divider line the game draws under tooltip headers.</summary>
     public static Texture2D? Divider => Load<Texture2D>(DividerTexture);
 
+    /// <summary>The check / cross the game's item panel shows for "found in Completion Log".</summary>
+    public static Texture2D? FoundIcon => Load<Texture2D>("res://Assets/CheckMark.png");
+    public static Texture2D? NotFoundIcon => Load<Texture2D>("res://Assets/cross.png");
+
     /// <summary>The parchment banner image itself (460x104), drawn whole rather than nine-sliced.</summary>
     public static Texture2D? BannerImage => Load<Texture2D>(BannerTexture);
 

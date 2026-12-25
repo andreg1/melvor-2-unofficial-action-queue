@@ -52,6 +52,11 @@ public sealed class QueueUi
     private readonly List<StopEntry> _stopEntries = new();
     private (object? component, object? target) _stopFor;
     private readonly Button _add;
+    private readonly Button _addStart;
+    private readonly Label _selectedName;
+    /// <summary>Mastery task table shown under the stop condition for the mastery stops (null otherwise).</summary>
+    private RichTextLabel? _stopTasks;
+    private ulong _stopTasksAt;
     private readonly Button _savedToggle;
     private readonly VBoxContainer _savedBox;
     private readonly LineEdit _saveName;
@@ -62,6 +67,8 @@ public sealed class QueueUi
     private readonly SearchDropdown _target;
     private readonly List<GamesByMalcs.Melvor2.Components.Actions.ActionComponent> _skills = new();
     private readonly List<object> _targets = new();
+    /// <summary>Plain recipe names, parallel to _targets (the list labels carry "(locked)").</summary>
+    private readonly List<string> _targetNames = new();
     private GamesByMalcs.Melvor2.Game? _pickerGame;
     private readonly VBoxContainer _rows;
     private readonly Label _empty;
@@ -238,10 +245,11 @@ public sealed class QueueUi
         pickRow.AddThemeConstantOverride("separation", 6);
         _skill = new SearchDropdown(Layer, "Skill…", "Skill to add: type to search or click the arrow");
         _skill.Root.CustomMinimumSize = new Vector2(180, 0);
-        _skill.ItemSelected += idx => { RefreshTargets(selectDefault: true); _settings.Skill = SelectedComponent?.Entity.Id; SaveSettings(); };
+        _skill.ItemSelected += idx => { _target!.ClearQuery(); RefreshTargets(selectDefault: true); _settings.Skill = SelectedComponent?.Entity.Id; SaveSettings(); };
         pickRow.AddChild(_skill.Root);
         _target = new SearchDropdown(Layer, "Search recipes…", "What to do: type to search (e.g. \"earth\", \"rune\"). Locked entries can be queued; they're skipped until unlocked.");
         _target.Root.SizeFlagsHorizontal = Control.SizeFlags.ExpandFill;
+        _target.KeepQuery = true; // type "dawnsteel" once, then pick and add items one after another
         _target.AboutToPopup += () => RefreshTargets(selectDefault: false);
         _target.ItemSelected += _ => RefreshStopOptions();
         pickRow.AddChild(_target.Root);
@@ -264,10 +272,22 @@ public sealed class QueueUi
         root.AddChild(_stopForm);
         _fullOnly.Add(_stopForm);
 
+        _selectedName = new Label { Text = "Selected: nothing yet", ClipText = true };
+        _selectedName.AddThemeFontSizeOverride("font_size", 13);
+        _selectedName.AddThemeColorOverride("font_color", Muted);
+        root.AddChild(_selectedName);
+        _fullOnly.Add(_selectedName);
+
         var addRow = new HBoxContainer();
         addRow.AddThemeConstantOverride("separation", 6);
-        _add = GameStyle.Variation(new Button { Text = "Add to queue", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, FocusMode = Control.FocusModeEnum.None }, GameStyle.GreenButton);
-        _add.Pressed += AddPressed;
+        // "Add to start" puts the entry where the queue goes next (after the running entry, or first
+        // when stopped); the green button adds to the end.
+        // Two equal buttons; the picked recipe is named on the line above them.
+        _addStart = GameStyle.Variation(new Button { Text = "Add to start", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, FocusMode = Control.FocusModeEnum.None }, GameStyle.GreenButton);
+        _addStart.Pressed += () => AddPressed(atStart: true);
+        addRow.AddChild(_addStart);
+        _add = GameStyle.Variation(new Button { Text = "Add to end", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, FocusMode = Control.FocusModeEnum.None }, GameStyle.GreenButton);
+        _add.Pressed += () => AddPressed(atStart: false);
         addRow.AddChild(_add);
         root.AddChild(addRow);
         _fullOnly.Add(addRow);
@@ -285,7 +305,7 @@ public sealed class QueueUi
         _fullOnly.Add(listPanel);
         _empty = new Label
         {
-            Text = "The queue is empty.\n\n1. Pick a skill and what to do above.\n2. Pick a stop condition and press \"Add to queue\". Nothing is interrupted.\n3. Repeat, then press Start.",
+            Text = "The queue is empty.\n\n1. Pick a skill and what to do above.\n2. Pick a stop condition and press \"Add to end\" (or \"Add to start\"). Nothing is interrupted.\n3. Repeat, then press Start.",
             AutowrapMode = TextServer.AutowrapMode.WordSmart,
         };
         _empty.AddThemeColorOverride("font_color", Muted);
@@ -400,19 +420,35 @@ public sealed class QueueUi
     {
         object? keep = !selectDefault && _target.Selected >= 0 && _target.Selected < _targets.Count ? _targets[_target.Selected] : null;
         _targets.Clear();
+        _targetNames.Clear();
         _target.Clear();
         var comp = SelectedComponent;
         var adapter = comp != null ? Adapters.For(comp) : null;
         if (comp == null || adapter == null) return;
+        // Completion log: each product gets the game's check (found) or cross (not found yet).
+        GamesByMalcs.Melvor2.Components.ItemCompletion.ItemCompletionComponent? log = null;
+        try
+        {
+            log = _manager.BoundGame?.Entities.GetAllObjects()
+                .OfType<GamesByMalcs.Melvor2.Entities.CompletionLog.CompletionLogEntity>().FirstOrDefault()?.ItemCompletion;
+        }
+        catch (Exception) { /* indicator is optional */ }
 
         int firstUnlocked = -1;
         foreach (var t in adapter.AllTargets(comp))
         {
             var availability = Adapters.GetAvailability(adapter, t);
             if (availability == Adapters.Availability.Hidden) continue;
-            string label = adapter.Name(t) + (availability == Adapters.Availability.Locked ? "  (locked)" : "");
+            string name = adapter.Name(t);
+            bool isNew = false, tracked = false;
+            if (log != null && Estimator.ProductItem(adapter, t) is { IgnoreCompletion: false } product)
+            {
+                try { isNew = !log.IsItemFound(product); tracked = true; } catch (Exception) { }
+            }
+            string label = name + (availability == Adapters.Availability.Locked ? "  (locked)" : "");
             var icon = adapter.Describe(t)?.Icon;
-            _target.AddIconItem(icon, label, dimmed: availability == Adapters.Availability.Locked);
+            _target.AddIconItem(icon, label, dimmed: availability == Adapters.Availability.Locked, found: tracked ? !isNew : null);
+            _targetNames.Add(name);
             if (availability == Adapters.Availability.Unlocked && firstUnlocked < 0) firstUnlocked = _targets.Count;
             _targets.Add(t);
         }
@@ -435,6 +471,9 @@ public sealed class QueueUi
     {
         var comp = SelectedComponent;
         var target = SelectedTarget;
+        // The search box keeps the search text, so the Add button names what will be added.
+        string? name = _target.Selected >= 0 && _target.Selected < _targetNames.Count ? _targetNames[_target.Selected] : null;
+        _selectedName.Text = name != null ? $"Selected: {name}" : "Selected: nothing yet";
         if (!force && ReferenceEquals(_stopFor.component, comp) && ReferenceEquals(_stopFor.target, target)) return;
         _stopFor = (comp, target);
 
@@ -484,8 +523,8 @@ public sealed class QueueUi
     }
 
     /// <summary>
-    /// Adds "· ~2h 10m" to the stop conditions that need no amount (None, the mastery task stops):
-    /// how long the picked recipe would run with that stop if started now.
+    /// Adds "· ~2h 10m until out of materials" to None: how long the picked recipe would run if started
+    /// now. (The mastery stops show their times in the task table under the dropdown instead.)
     /// </summary>
     private void UpdateStopEstimates()
     {
@@ -495,14 +534,13 @@ public sealed class QueueUi
         {
             var entry = _stopEntries[i];
             string text = entry.Label;
-            if (comp != null && target != null && entry.Kind is StopKind.UntilStopped or StopKind.MasteryTask or StopKind.MasteryTasks)
+            if (comp != null && target != null && entry.Kind == StopKind.UntilStopped)
             {
                 Eta? eta = null;
                 try { eta = _manager.PreviewEta(comp, target, new StopChoice(entry.Kind, 0, null, null, null)); }
                 catch (Exception) { /* best effort */ }
                 if (eta is { Kind: EtaKind.Known } known)
-                    text += entry.Kind == StopKind.UntilStopped ? $"  ·  {known.Short()} until out of materials"
-                        : known.Limited ? $"  ·  {known.Short()}, then out of materials" : $"  ·  {known.Short()}";
+                    text += $"  ·  {known.Short()} until out of materials";
             }
             if (_stop.GetItemText(i) != text) _stop.SetItemText(i, text);
         }
@@ -516,8 +554,26 @@ public sealed class QueueUi
             _stopForm.RemoveChild(child);
             child.QueueFree();
         }
+        _stopTasks = null;
         var stop = SelectedStop;
         if (stop == null) return;
+
+        if (stop.Kind is StopKind.MasteryTask or StopKind.MasteryTasks)
+        {
+            // The recipe's tasks with progress and estimates, like the queue row's hover box.
+            _stopTasks = new RichTextLabel { BbcodeEnabled = true, FitContent = true, ScrollActive = false,
+                AutowrapMode = TextServer.AutowrapMode.Off, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            foreach (var size in new[] { "normal_font_size", "bold_font_size" }) _stopTasks.AddThemeFontSizeOverride(size, 13);
+            _stopTasks.AddThemeColorOverride("default_color", new Color(TipText));
+            _stopTasks.AddThemeConstantOverride("table_h_separation", 14);
+            _stopTasks.AddThemeConstantOverride("table_v_separation", 3);
+            var box = new PanelContainer();
+            if (GameStyle.Inner() is { } inner) box.AddThemeStyleboxOverride("panel", inner);
+            box.AddChild(_stopTasks);
+            _stopForm.AddChild(box);
+            RefreshStopTasks();
+            return;
+        }
 
         if (stop.Option != null)
         {
@@ -577,14 +633,14 @@ public sealed class QueueUi
         return new StopChoice(StopKind.GameOption, amount, stop.Key, itemId, StopOptions.Describe(option));
     }
 
-    private void AddPressed()
+    private void AddPressed(bool atStart)
     {
         if (SelectedComponent is not { } comp || SelectedTarget is not { } target) { Flash("Pick a skill and a target first."); return; }
         CommitTypedValues(_stopForm);
         SyncOptionAmount();
         var choice = CurrentStopChoice(out var problem);
         if (choice == null) { Flash(problem ?? "Invalid stop condition."); return; }
-        string added = _manager.AddTarget(comp, target, choice);
+        string added = _manager.AddTarget(comp, target, choice, atStart);
         if (SelectedStop?.Option is { IsConfigurationValid: false })
             added += ". Already met right now: it runs only if earlier entries change that, otherwise it's skipped.";
         Flash(added);
@@ -625,6 +681,18 @@ public sealed class QueueUi
             ModEntry.Log($"Stop option held {amount}, box shows {shown}: using the box.");
             StopOptions.Apply(option, shown, itemId);
         }
+    }
+
+    /// <summary>Fills the picker's mastery task table (called on change and about once a second).</summary>
+    private void RefreshStopTasks()
+    {
+        if (_stopTasks == null || SelectedStop is not { } stop || SelectedComponent is not { } comp || SelectedTarget is not { } target) return;
+        _stopTasksAt = Time.GetTicksMsec();
+        List<TaskLine> lines;
+        try { lines = _manager.PreviewTasks(comp, target, stop.Kind); }
+        catch (Exception) { lines = new(); }
+        string text = lines.Count > 0 ? TasksBbcode(lines) : $"[color={TipDim}]No Mastery Guild tasks for this recipe.[/color]";
+        if (_stopTasks.Text != text) _stopTasks.Text = text;
     }
 
     /// <summary>
@@ -734,6 +802,7 @@ public sealed class QueueUi
         }
         if (!inGame) return;
         UpdateHover();
+        if (_stopTasks != null && _stopTasks.IsVisibleInTree() && Time.GetTicksMsec() - _stopTasksAt > 1000) RefreshStopTasks();
         var screen = Layer.GetViewport().GetVisibleRect().Size;
 
         if (!_positioned && screen.X > 0)
@@ -757,7 +826,7 @@ public sealed class QueueUi
         List<RowView> rows;
         bool running, loop, bound;
         string status;
-        int current, count, next;
+        int current, count, next, startAt;
         lock (_manager.Sync)
         {
             running = _manager.Running;
@@ -767,6 +836,7 @@ public sealed class QueueUi
             current = _manager.CurrentIndex;
             count = _manager.Entries.Count;
             next = _manager.NextIndex;
+            startAt = _manager.StartAt;
             rows = new List<RowView>(count);
             // Estimated in queue order, so each entry sees what earlier entries make and use.
             // Entries before the queue's position are done for this pass: no estimate.
@@ -805,6 +875,7 @@ public sealed class QueueUi
         _skip.Disabled = !running;
         _clear.Disabled = count == 0;
         _add.Disabled = !bound;
+        _addStart.Disabled = !bound;
         _loop.SetPressedNoSignal(loop);
         bool showMini = _settings.Minimized && running && current >= 0 && current < rows.Count;
         _mini.Visible = showMini;
@@ -834,15 +905,18 @@ public sealed class QueueUi
                 ? ("Mastery Tasks for this Recipe", limited ? warning + "\n\n" + r.Tasks : r.Tasks)
                 : limited ? ("Not Enough Materials", warning) : ("", "");
             if (i < _rowTips.Count) _rowTips[i] = tip;
-            cond.AddThemeColorOverride("font_color", r.Current ? Accent : r.Error != null || !r.Resolved ? ErrorColor : Muted);
-            marker.Text = r.Current ? ">" : $"{i + 1}.";
-            marker.AddThemeColorOverride("font_color", r.Current ? Accent : Muted);
-            if (r.Current != _rowCurrent[i] || !_rowStyled[i])
+            // Highlighted: the running entry, or (stopped/paused) the entry Start will begin with.
+            bool highlight = r.Current || (!running && count > 0 && i == next);
+            bool chosenNext = running && i == startAt && !r.Current;
+            cond.AddThemeColorOverride("font_color", highlight ? Accent : r.Error != null || !r.Resolved ? ErrorColor : Muted);
+            marker.Text = r.Current ? ">" : chosenNext ? "next" : $"{i + 1}.";
+            marker.AddThemeColorOverride("font_color", highlight || chosenNext ? Accent : Muted);
+            if (highlight != _rowCurrent[i] || !_rowStyled[i])
             {
                 _rowStyled[i] = true;
-                _rowCurrent[i] = r.Current;
-                bg.AddThemeStyleboxOverride("panel", GameStyle.Row(r.Current)
-                    ?? MakeBox(r.Current ? new Color(0.25f, 0.21f, 0.10f, 0.9f) : new Color(0.15f, 0.16f, 0.20f, 0.9f), 5, 6));
+                _rowCurrent[i] = highlight;
+                bg.AddThemeStyleboxOverride("panel", GameStyle.Row(highlight)
+                    ?? MakeBox(highlight ? new Color(0.25f, 0.21f, 0.10f, 0.9f) : new Color(0.15f, 0.16f, 0.20f, 0.9f), 5, 6));
             }
         }
     }
@@ -984,12 +1058,21 @@ public sealed class QueueUi
             int index = i;
             var r = rows[i];
 
-            var bg = new PanelContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            var bg = new PanelContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, MouseDefaultCursorShape = Control.CursorShape.PointingHand };
+            // Click a row: Start begins there (or, while running, it goes next).
+            bg.GuiInput += ev =>
+            {
+                if (ev is InputEventMouseButton { Pressed: true, ButtonIndex: MouseButton.Left })
+                {
+                    Flash(_manager.SetStartAt(index));
+                    bg.AcceptEvent();
+                }
+            };
             var line = new HBoxContainer();
             line.AddThemeConstantOverride("separation", 8);
             bg.AddChild(line);
 
-            var marker = new Label { CustomMinimumSize = new Vector2(26, 0), HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
+            var marker = new Label { CustomMinimumSize = new Vector2(36, 0), HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
             line.AddChild(marker);
 
             var icon = new TextureRect
