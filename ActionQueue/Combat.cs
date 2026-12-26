@@ -241,18 +241,21 @@ internal sealed class CombatAdapter : IActionAdapter
         var skip = new HashSet<string>(rules.Skip);
         if (skip.Contains(master.CurrentTask.Id))
         {
-            bool anyAllowed = master.Data.Areas.SelectMany(a => a.Enemies)
-                .Any(e => !skip.Contains(e.Id) && !master.IsEnemyBlocked(e));
+            // The game gives any monster of the master's areas that isn't blocked or demo-locked.
+            bool anyAllowed = MasterEnemies(master).Any(e => !skip.Contains(e.Id) && CanBeTask(master, e));
             if (!anyAllowed) return "every monster this master gives is on the don't-fight list";
             // If auto-slayer already sent the fight to this monster, Maintain follows the reroll from it.
-            t.LastTask = master.CurrentTask;
-            for (int i = 0; i < 200 && master.CurrentTask is { } task && skip.Contains(task.Id); i++)
+            // Otherwise LastTask stays the enemy being fought (the finished task), which Maintain moves on from.
+            var areas = Game?.Entities.GetAllObjects().OfType<CombatEntity>().FirstOrDefault()?.Areas;
+            if (areas == null || ReferenceEquals(areas.SelectedEnemy, master.CurrentTask)) t.LastTask = master.CurrentTask;
+            for (int i = 0; i < MaxRerolls && master.CurrentTask is { } task && skip.Contains(task.Id); i++)
             {
                 var cost = master.Stats.RerollCost.Value;
                 if (!CanPay(cost)) return $"not enough {cost.Currency.DisplayName.Text} to reroll the slayer task";
                 master.RerollTask();
             }
-            if (master.CurrentTask is { } still && skip.Contains(still.Id)) return "rerolls kept landing on don't-fight monsters";
+            // Still unlucky after MaxRerolls: carry on next tick (running) rather than give up after paying.
+            if (master.CurrentTask is { } still && skip.Contains(still.Id)) return null;
         }
 
         if (master.CurrentTask is { } current && !master.IsTaskExtended && rules.Extend.Contains(current.Id)
@@ -261,7 +264,15 @@ internal sealed class CombatAdapter : IActionAdapter
         return null;
     }
 
-    /// <summary>The monsters a slayer master can give as tasks (for the rules picker).</summary>
+    /// <summary>Rerolls tried per call (each costs the master's currency); more follow on the next tick.</summary>
+    private const int MaxRerolls = 50;
+
+    /// <summary>Whether the game can give this monster as a task (same rule as ActiveSlayerMaster's list).</summary>
+    internal static bool CanBeTask(ActiveSlayerMaster master, Enemy enemy)
+        => !master.IsEnemyBlocked(enemy)
+           && enemy.Requirements?.Conditions.Any(c => c is GamesByMalcs.Melvor2.Components.Completion.DemoLockedCondition) != true;
+
+    /// <summary>The monsters in a slayer master's areas (for the rules picker and drop stops).</summary>
     internal static List<Enemy> MasterEnemies(ActiveSlayerMaster master)
         => master.Data.Areas.SelectMany(a => a.Enemies).Distinct().ToList();
 

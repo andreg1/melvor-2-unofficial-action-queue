@@ -505,9 +505,10 @@ internal static class Estimator
     private sealed record TaskNeed(ActiveMasteryGuildTask Task, (double done, double needed)? Progress, double? PerAction, double? Actions, bool Done);
 
     /// <summary>The recipe tasks an entry advances (the running entry's own list while it runs).</summary>
-    private static List<ActiveMasteryGuildTask> TasksOf(QueueEntry e, bool isCurrent)
+    /// <param name="all">Every task of the recipe (the hover table), not just the ones the running stop tracks.</param>
+    private static List<ActiveMasteryGuildTask> TasksOf(QueueEntry e, bool isCurrent, bool all = false)
     {
-        if (isCurrent && e.MasteryTaskList != null) return e.MasteryTaskList;
+        if (!all && isCurrent && e.MasteryTaskList != null) return e.MasteryTaskList;
         // Cached (the lookup walks the game data), but refreshed every 30 s so it follows the guild.
         long now = System.Environment.TickCount64;
         if (e.EstimateTasks == null || now - e.EstimateTasksAt > 30_000)
@@ -522,9 +523,9 @@ internal static class Estimator
     /// Each of the entry's recipe tasks: progress (including what earlier queue entries are forecast to
     /// add), progress per action, and the actions it still needs (null = can't tell).
     /// </summary>
-    private static List<TaskNeed> TaskNeeds(QueueEntry e, bool isCurrent, object? stats)
+    private static List<TaskNeed> TaskNeeds(QueueEntry e, bool isCurrent, object? stats, bool all = false)
     {
-        var tasks = TasksOf(e, isCurrent);
+        var tasks = TasksOf(e, isCurrent, all);
         int actions = e.ActionsDone - e.BaseActions;
         var result = new List<TaskNeed>(tasks.Count);
         foreach (var t in tasks)
@@ -581,8 +582,9 @@ internal static class Estimator
             var stats = Stats(e.Target!);
             double? msPer = MsPerAction(e, isCurrent, stats);
             double? cap = MaxActionsByMaterials(e.Component!, stats);
-            foreach (var need in TaskNeeds(e, isCurrent, stats))
+            foreach (var need in TaskNeeds(e, isCurrent, stats, all: true))
             {
+                if (need.Task.IsComplete) continue; // only what's left to do
                 string name = TaskName(need.Task);
                 // Goal descriptions already show the game's "done / needed"; add the forecast percentage.
                 string progress = need.Progress is { } p && p.needed > 0 ? $"{Math.Clamp(p.done / p.needed, 0, 1):P0}" : "";
@@ -829,6 +831,15 @@ internal static class Estimator
         return Math.Max(1, Num(Prop(stats, "Steps")) ?? 1);
     }
 
+    /// <summary>Chance-drop tables on recipe stats, and whether each rolls once per craft (else every action).</summary>
+    private static readonly (string table, bool perCraft)[] s_chanceTables =
+    {
+        ("OnHitItemChances", false),      // woodcutting, mining: every hit
+        ("OnCutItemChances", true),       // woodcutting: when the tree falls
+        ("SpecialProductChances", false), // fishing: every catch
+        ("ProductChances", true),         // firemaking: every burn
+    };
+
     private static double? ProductPerAction(object? stats, Item item, object? recipe)
     {
         double total = 0;
@@ -836,10 +847,19 @@ internal static class Estimator
         foreach (var v in Values(Prop(stats, "Products")))
             if (v is ItemQuantityChance qc && qc.Item.Id == item.Id)
                 total += qc.Quantity * Math.Clamp(qc.Chance, 0, 1); // Chance is a 0..1 fraction, rolled per product
-        if (total > 0) return total / StepsPerCraft(stats);
-        // Gathering skills: ProductQuantity is for the recipe's main product only (not gems, bonus drops...).
-        if (Prop(recipe, "Product") is ItemQuantity main && main.Item.Id != item.Id) return null;
-        return Num(Prop(stats, "ProductQuantity")) is { } q && q > 0 ? q / StepsPerCraft(stats) : null;
+        double perAction = total / StepsPerCraft(stats);
+        // Chance drops (bird nests and seeds, gems, fishing specials, firemaking extras): quantity x chance,
+        // the average. On-hit tables roll every action; on-cut / per-product tables once per completed craft.
+        foreach (var (table, perCraft) in s_chanceTables)
+            foreach (var v in Values(Prop(stats, table)))
+                if (v is ItemQuantityChance qc && qc.Item.Id == item.Id)
+                    perAction += qc.Quantity * Math.Clamp(qc.Chance, 0, 1) / (perCraft ? StepsPerCraft(stats) : 1);
+        // Gathering skills: ProductQuantity is for the recipe's main product only (not gems, bonus drops...),
+        // when the stats don't list products themselves.
+        bool isMain = Prop(recipe, "Product") is not ItemQuantity main || main.Item.Id == item.Id; // unknown main: as before
+        if (total == 0 && isMain && Num(Prop(stats, "ProductQuantity")) is { } q && q > 0)
+            perAction += q / StepsPerCraft(stats);
+        return perAction > 0 ? perAction : null;
     }
 
     private static double? CostPerAction(object? stats, Item item)

@@ -712,12 +712,22 @@ public sealed class QueueUi
         foreach (var enemy in CombatAdapter.MasterEnemies(master))
         {
             if (enemy.DisplayRequirements is { AreMet: false }) continue; // the game hides these too
-            if (master.IsEnemyBlocked(enemy)) continue; // never given as a task, so nothing to choose
+            bool blocked = master.IsEnemyBlocked(enemy);
+            if (!blocked && !CombatAdapter.CanBeTask(master, enemy)) continue; // demo-locked: not in this version
             var nameRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
             nameRow.AddChild(new TextureRect { Texture = ((GamesByMalcs.Melvor2.Data.IDescribedObject)enemy).Icon, CustomMinimumSize = new Vector2(22, 22),
                 ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize, StretchMode = TextureRect.StretchModeEnum.KeepAspectCentered });
-            nameRow.AddChild(new Label { Text = enemy.DisplayName.Text, ClipText = true, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill });
+            var nameLabel = new Label { Text = enemy.DisplayName.Text + (blocked ? "  (blocked)" : ""), ClipText = true, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            if (blocked) nameLabel.AddThemeColorOverride("font_color", Muted);
+            nameRow.AddChild(nameLabel);
             grid.AddChild(nameRow);
+            if (blocked)
+            {
+                // Blocked monsters are never given as tasks: listed for reference, nothing to choose.
+                grid.AddChild(new Control());
+                grid.AddChild(new Control());
+                continue;
+            }
 
             string id = enemy.Id;
             var skip = new CheckBox { Text = "Don't fight", ButtonPressed = rules.Skip.Contains(id), FocusMode = Control.FocusModeEnum.None };
@@ -809,7 +819,7 @@ public sealed class QueueUi
         List<TaskLine> lines;
         try { lines = _manager.PreviewTasks(comp, target, stop.Kind); }
         catch (Exception) { lines = new(); }
-        string text = lines.Count > 0 ? TasksBbcode(lines) : $"[color={TipDim}]No Mastery Guild tasks for this recipe.[/color]";
+        string text = lines.Count > 0 ? TasksBbcode(lines) : $"[color={TipDim}]No unfinished Mastery Guild tasks for this recipe.[/color]";
         if (_stopTasks.Text != text) _stopTasks.Text = text;
     }
 

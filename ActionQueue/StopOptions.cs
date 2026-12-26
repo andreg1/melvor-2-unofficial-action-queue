@@ -198,7 +198,9 @@ public static class StopOptions
                         foreach (var weighted in group.Enemies) FromDrops(weighted.Enemy.Drops);
                     break;
                 case CombatKind.Slayer:
-                    if (target.Master!.CurrentTask is { } task) FromDrops(task.Drops); // the current task's enemy
+                    // Every monster the master can give, so the stop still fits after the task changes.
+                    foreach (var enemy in CombatAdapter.MasterEnemies(target.Master!))
+                        if (CombatAdapter.CanBeTask(target.Master!, enemy)) FromDrops(enemy.Drops);
                     break;
             }
         }

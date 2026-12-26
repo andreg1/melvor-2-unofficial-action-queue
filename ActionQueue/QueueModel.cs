@@ -150,7 +150,18 @@ public sealed class QueueEntry
 
     /// <summary>The skill whose level this entry tracks: the Reach Level option's skill (combat picks one), else the entry's own.</summary>
     public ExperienceComponent? Experience => (EstimateOption as LevelStopOption)?.Experience
+        ?? OptionSkill()
         ?? (Component?.Entity as ILeveledEntity<ExperienceComponent>)?.Experience;
+
+    /// <summary>Combat level stops ("LevelStopOption:&lt;entity id&gt;") before their first run: that skill's XP.</summary>
+    private ExperienceComponent? OptionSkill()
+    {
+        const string prefix = "LevelStopOption:";
+        if (OptionType is not { } key || !key.StartsWith(prefix, StringComparison.Ordinal) || CombatAdapter.Game is not { } game) return null;
+        return game.Entities.TryGetObjectById(key[prefix.Length..], out var entity)
+            ? (entity as ILeveledEntity<ExperienceComponent>)?.Experience
+            : null;
+    }
 
     /// <summary>
     /// Prepares the stop condition for a new run. Returns an error text when the entry shouldn't
