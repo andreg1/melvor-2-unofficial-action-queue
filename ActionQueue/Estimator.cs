@@ -600,9 +600,21 @@ internal static class Estimator
     private static void ApplyTaskFlows(QueueEntry e, bool isCurrent, double actions)
     {
         if (s_taskLedger == null) return;
-        foreach (var need in TaskNeeds(e, isCurrent, Stats(e.Target!)))
-            if (!need.Done && need.PerAction is { } r)
-                s_taskLedger[need.Task] = (s_taskLedger.TryGetValue(need.Task, out var v) ? v : 0) + r * actions;
+        var needs = TaskNeeds(e, isCurrent, Stats(e.Target!));
+        // "Next Mastery Task" stops when one task completes. Others the estimate says finish on the same
+        // action (rounding, e.g. 25,000 trees vs 75,000 sticks) are still separate steps: leave them one
+        // action short, so the next entry gets them instead of all completing here.
+        TaskNeed? first = e.Kind == StopKind.MasteryTask
+            ? needs.Where(n => !n.Done && n.Actions != null).OrderBy(n => n.Actions).FirstOrDefault()
+            : null;
+        foreach (var need in needs)
+        {
+            if (need.Done || need.PerAction is not { } r) continue;
+            double add = r * actions;
+            if (first != null && !ReferenceEquals(need, first) && need.Progress is { } p && p.done + add >= p.needed)
+                add = Math.Max(0, p.needed - p.done - r);
+            s_taskLedger[need.Task] = (s_taskLedger.TryGetValue(need.Task, out var v) ? v : 0) + add;
+        }
     }
 
     /// <summary>
@@ -620,13 +632,12 @@ internal static class Estimator
             double? cap = MaxActionsByMaterials(e.Component!, stats);
             foreach (var need in TaskNeeds(e, isCurrent, stats, all: true))
             {
-                if (need.Task.IsComplete) continue; // only what's left to do
+                if (need.Task.IsComplete) continue; // only what's left to do (earlier entries' tasks stay, marked)
                 string name = TaskName(need.Task);
                 // Goal descriptions already show the game's "done / needed"; add the forecast percentage.
                 string progress = need.Progress is { } p && p.needed > 0 ? $"{Math.Clamp(p.done / p.needed, 0, 1):P0}" : "";
                 string eta;
-                if (need.Task.IsComplete) eta = "done";
-                else if (need.Done) eta = "done by an earlier entry";
+                if (need.Done) eta = "done by an earlier entry";
                 else if (need.Actions is { } n && msPer is { } ms)
                     eta = cap is { } c && c < n ? $"~{Eta.Format(c * ms)}, then out of materials" : "~" + Eta.Format(n * ms);
                 else if (msPer is { } msLuck && LuckPerAction(e, need.Task, stats) is { } luck)
