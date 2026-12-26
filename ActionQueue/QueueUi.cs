@@ -1019,9 +1019,12 @@ public sealed class QueueUi
             etaLabel.AddThemeColorOverride("font_color", limited ? ErrorColor : r.Current ? Accent : Muted);
             string warning = $"[color={TipRed}]Not enough materials for the full amount: it will stop early, after about this long.[/color]"
                 + (r.Shortage != null ? "\n\n" + r.Shortage : "");
+            // Not limited but with a materials note: "until it stops", naming what runs out first.
+            string? runsOut = !limited ? r.Shortage : null;
             var tip = r.Tasks != null
-                ? ("Mastery Tasks for this Recipe", limited ? warning + "\n\n" + r.Tasks : r.Tasks)
-                : limited ? ("Not Enough Materials", warning) : ("", "");
+                ? ("Mastery Tasks for this Recipe", limited ? warning + "\n\n" + r.Tasks : runsOut != null ? runsOut + "\n\n" + r.Tasks : r.Tasks)
+                : limited ? ("Not Enough Materials", warning)
+                : runsOut != null ? ("Until Materials Run Out", runsOut) : ("", "");
             if (i < _rowTips.Count) _rowTips[i] = tip;
             // Highlighted: the running entry, or (stopped/paused) the entry Start will begin with.
             bool highlight = r.Current || (!running && count > 0 && i == next);

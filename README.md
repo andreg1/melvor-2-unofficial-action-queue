@@ -125,7 +125,8 @@ How the queue behaves:
   Mastery Task" shows the soonest task, "Recipe Mastery Tasks" the slowest. "no end" marks entries
   that only stop when you stop them. Entries are estimated in queue order: each one counts the items earlier entries
   are expected to make and use. A **red** time means the entry will run out of materials before
-  its stop condition; hover the row for details (and, for mastery stops, each task's estimate).
+  its stop condition; hover the row for details (and, for mastery stops, each task's estimate). For
+  "until it stops" crafting entries, hovering names the ingredient that runs out first.
 - **Offline:** the queue keeps advancing while the game catches up on offline time, both after
   sleep or alt-tab and after closing the game. Whenever the game saves, the queue's position and the
   current entry's progress are saved next to it. When that save loads, the queue resumes at the

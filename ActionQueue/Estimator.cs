@@ -157,6 +157,10 @@ internal static class Estimator
                     double wantActions = craftsNeeded is { } cn ? cn * StepsPerCraft(Stats(e.Target!)) : want;
                     try { shortage = Shortage(e, wantActions); } catch (Exception) { /* best effort */ }
                 }
+                else if (e.Kind == StopKind.UntilStopped && eta.Kind == EtaKind.Known)
+                {
+                    try { shortage = RunsOut(e); } catch (Exception) { /* best effort */ }
+                }
                 result[i] = (eta, TaskBreakdown(e, isCurrent), shortage);
                 if (actions is { } n && n > 0 && e.IsResolved)
                 {
@@ -216,6 +220,38 @@ internal static class Estimator
         return "[table=4][cell][color=#A89F86]Ingredient[/color][/cell][cell][right][color=#A89F86]Needed[/color][/right][/cell]"
             + "[cell][right][color=#A89F86]Have[/color][/right][/cell][cell][right][color=#A89F86]Missing[/color][/right][/cell]"
             + rows + "[/table]";
+    }
+
+    /// <summary>
+    /// For "until it stops": which ingredient runs out first, as BBCode. A line naming it, then a table:
+    /// item, per craft, available when the entry starts (after earlier entries), crafts it's enough for.
+    /// </summary>
+    private static string? RunsOut(QueueEntry e)
+    {
+        if (e.Component is not IInventoryWalletComponent inv) return null;
+        var stats = Stats(e.Target!);
+        var items = new List<(Item item, double per, double have, double crafts)>();
+        foreach (var v in Values(Prop(stats, "ItemCost")))
+            if (v is ItemQuantity iq && iq.Quantity > 0)
+            {
+                double have = Math.Floor(Have(inv, iq.Item));
+                items.Add((iq.Item, iq.Quantity, have, Math.Floor(have / iq.Quantity)));
+            }
+        if (items.Count == 0) return null;
+        double min = items.Min(x => x.crafts);
+        string Icon(Item item) => item.Icon?.ResourcePath is { Length: > 0 } path ? $"[img height=1.25em]{path}[/img] " : "";
+        var first = items.Where(x => x.crafts == min).Select(x => Icon(x.item) + x.item.DisplayName.GetPluralText(2));
+        var sb = new System.Text.StringBuilder();
+        sb.Append($"Runs out of [color=#F27366]{string.Join(", ", first)}[/color] after {min:N0} crafts.\n\n");
+        sb.Append("[table=4][cell][color=#A89F86]Ingredient[/color][/cell][cell][right][color=#A89F86]Per craft[/color][/right][/cell]")
+          .Append("[cell][right][color=#A89F86]Have[/color][/right][/cell][cell][right][color=#A89F86]Enough for[/color][/right][/cell]");
+        foreach (var (item, per, have, crafts) in items)
+        {
+            string enough = crafts == min ? $"[color=#F27366]{crafts:N0}[/color]" : $"{crafts:N0}";
+            sb.Append($"[cell]{Icon(item)}{item.DisplayName.GetPluralText(2)}[/cell]")
+              .Append($"[cell][right]{per:N0}[/right][/cell][cell][right]{have:N0}[/right][/cell][cell][right]{enough}[/right][/cell]");
+        }
+        return sb.Append("[/table]").ToString();
     }
 
     /// <summary>Adds what <paramref name="actions"/> actions of this entry make, and removes what they use.</summary>
