@@ -9,7 +9,7 @@ namespace ActionQueue;
 /// <summary>Entry point called by MelvorModLoader at the start of Main._Ready().</summary>
 public static class ModEntry
 {
-    public const string Version = "1.20.0";
+    public const string Version = "1.20.3";
 
     public static QueueManager Manager { get; } = new();
     public static string DataDirectory { get; private set; } = "";

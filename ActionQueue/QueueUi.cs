@@ -712,13 +712,11 @@ public sealed class QueueUi
         foreach (var enemy in CombatAdapter.MasterEnemies(master))
         {
             if (enemy.DisplayRequirements is { AreMet: false }) continue; // the game hides these too
+            if (master.IsEnemyBlocked(enemy)) continue; // never given as a task, so nothing to choose
             var nameRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
             nameRow.AddChild(new TextureRect { Texture = ((GamesByMalcs.Melvor2.Data.IDescribedObject)enemy).Icon, CustomMinimumSize = new Vector2(22, 22),
                 ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize, StretchMode = TextureRect.StretchModeEnum.KeepAspectCentered });
-            bool blocked = master.IsEnemyBlocked(enemy);
-            var name = new Label { Text = enemy.DisplayName.Text + (blocked ? "  (blocked)" : ""), ClipText = true, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
-            if (blocked) name.AddThemeColorOverride("font_color", Muted);
-            nameRow.AddChild(name);
+            nameRow.AddChild(new Label { Text = enemy.DisplayName.Text, ClipText = true, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill });
             grid.AddChild(nameRow);
 
             string id = enemy.Id;
@@ -909,6 +907,10 @@ public sealed class QueueUi
             _seenRevision = -1;
         }
         if (!inGame) return;
+        // Containers only ever grow to fit; shrink back when content goes away (minimizing, a size
+        // computed while the panel was still hidden on the loading screen, fewer rows...).
+        var fit = _panel.GetCombinedMinimumSize();
+        if (_panel.Size.X > fit.X + 0.5f || _panel.Size.Y > fit.Y + 0.5f) _panel.ResetSize();
         UpdateHover();
         UpdateNotice();
         if (_stopTasks != null && _stopTasks.IsVisibleInTree() && Time.GetTicksMsec() - _stopTasksAt > 1000) RefreshStopTasks();

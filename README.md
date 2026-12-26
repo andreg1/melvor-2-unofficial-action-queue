@@ -119,7 +119,8 @@ How the queue behaves:
   actions. Speeds measured on earlier runs are remembered (`rates.json`), so estimates improve the
   more you use a recipe. Item amounts are a plain estimate from the recipe: its listed output and
   full ingredient cost and step count, without doubling, preservation or step skipping, so real
-  runs usually do a little better. Mastery task stops use each task's own progress (e.g. 1,787 / 2,500): "Next
+  runs usually do a little better. Luck-based mastery tasks (early breaks, instant cuts, double damage, skipped steps, preservation,
+  astrology events) show an average such as "1 every ~3h" from the chance and action speed. Mastery task stops use each task's own progress (e.g. 1,787 / 2,500): "Next
   Mastery Task" shows the soonest task, "Recipe Mastery Tasks" the slowest. "no end" marks entries
   that only stop when you stop them. Entries are estimated in queue order: each one counts the items earlier entries
   are expected to make and use. A **red** time means the entry will run out of materials before
@@ -145,7 +146,8 @@ Combat:
   time stop for combat.
 - **Slayer tasks** fight the master's current task (asking for one if there's none) and move on to
   each new task by themselves, with or without the game's auto-slayer.
-- **Slayer task rules:** picking a slayer master shows its monsters with two checkboxes.
+- **Slayer task rules:** picking a slayer master shows its monsters (except ones you've blocked in
+  the game, which it never gives as tasks) with two checkboxes.
   - **Don't fight:** if the task is that monster, the queue rerolls it (paying the reroll cost) until it
     gets one that isn't on the list. If you can't afford a reroll, or every monster is on the list,
     the entry is skipped and the row says why.

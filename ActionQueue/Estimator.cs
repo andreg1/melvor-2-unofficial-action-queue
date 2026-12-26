@@ -591,6 +591,8 @@ internal static class Estimator
                 else if (need.Done) eta = "done by an earlier entry";
                 else if (need.Actions is { } n && msPer is { } ms)
                     eta = cap is { } c && c < n ? $"~{Eta.Format(c * ms)}, then out of materials" : "~" + Eta.Format(n * ms);
+                else if (msPer is { } msLuck && LuckPerAction(e, need.Task, stats) is { } luck)
+                    eta = $"1 every ~{Eta.Format(msLuck / luck)}"; // chance-based: average time per occurrence
                 else eta = "?";
                 lines.Add(new TaskLine(name, progress, eta, !need.Done && eta.Contains("materials")));
             }
@@ -690,6 +692,47 @@ internal static class Estimator
     }
 
     private static ItemStatisticCondition? ItemStatCondition(object? condition) => condition as ItemStatisticCondition;
+
+    /// <summary>
+    /// Chance-based tasks (early breaks, instant cuts, double damage, skipped steps, preservation,
+    /// astrology events): how often one happens per action, from the game's chance stat. Shown as an
+    /// average ("1 every ~3h"), not counted into stop estimates.
+    /// </summary>
+    private static double? LuckPerAction(QueueEntry e, ActiveMasteryGuildTask t, object? stats)
+    {
+        var goal = t.Task.Goal;
+        var recipe = e.Adapter!.Describe(e.Target!);
+        if (goal == null || !Same(goal, "Recipe", recipe, null)) return null;
+        double? Chance(string name) => Num(Prop(Prop(stats, name), "Total")) ?? Num(Prop(stats, name));
+        double? rate = goal switch
+        {
+            GamesByMalcs.Melvor2.Entities.Mining.EarlyBreakGoal => Num(Prop(stats, "RockBreakChance")), // rolled every hit
+            GamesByMalcs.Melvor2.Entities.Woodcutting.Goals.InstantCutGoal => Chance("InstantCutChance"),
+            GamesByMalcs.Melvor2.Entities.Woodcutting.Goals.DealDoubleDamageGoal => Chance("DoubleDamageChance"),
+            GamesByMalcs.Melvor2.Components.ArtisanAction.SkipStepGoal => Chance("SkipStepChance"),
+            GamesByMalcs.Melvor2.Components.ArtisanAction.PreserveItemGoal
+                or GamesByMalcs.Melvor2.Entities.Cooking.Goals.PreserveCookingItemGoal
+                or GamesByMalcs.Melvor2.Entities.Firemaking.PreserveFiremakingItemGoal
+                or GamesByMalcs.Melvor2.Entities.Herblore.Goals.PreserveHerbloreItemGoal
+                => Chance("PreservationChance") / StepsPerCraft(stats), // rolled once per craft
+            GamesByMalcs.Melvor2.Entities.Astrology.Goals.ObserveEventGoal => EventChance(goal, stats),
+            _ => null,
+        };
+        return rate is { } r && r > 0 ? Math.Min(r, 1) : null;
+    }
+
+    /// <summary>Astrology: chance per study of the goal's event (or any event).</summary>
+    private static double? EventChance(object goal, object? stats)
+    {
+        var wanted = Prop(goal, "Event");
+        double none = 1;
+        foreach (var ev in Prop(Prop(stats, "EventStats"), "List") as IEnumerable ?? Array.Empty<object>())
+        {
+            if (wanted != null && !ReferenceEquals(Prop(Prop(ev, "Event"), "Value"), wanted)) continue;
+            if (Num(Prop(ev, "Chance")) is { } c) none *= 1 - Math.Clamp(c, 0, 1);
+        }
+        return 1 - none;
+    }
 
     /// <summary>
     /// Whether a goal's filter property matches the recipe: true when the goal leaves it unset (unless
