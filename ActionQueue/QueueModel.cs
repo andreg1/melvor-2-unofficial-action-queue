@@ -290,6 +290,13 @@ public sealed class QueueEntry
                 if (_goal != null) return $"{label}  ({_goal.CurrentProgress:N0}/{_goal.MaxProgress:N0})";
                 if (_condition != null)
                 {
+                    // Reach Level: the game's % is total XP / total XP for the level, which sits at 99% for a
+                    // whole high level. Show the level and the XP still to go instead.
+                    if (OptionType?.Contains("Level") == true && Experience is { } exp)
+                    {
+                        double toGo = Math.Max(0, exp.Table.GetXpForLevel((int)Amount) - exp.Xp);
+                        return $"{label}  (level {exp.Level}, {toGo:N0} XP to go)";
+                    }
                     // Owned / remaining: the real count reads better than the game's "% since this run started".
                     if (OwnedNow() is { } have)
                         return OptionType?.Contains("Remaining") == true

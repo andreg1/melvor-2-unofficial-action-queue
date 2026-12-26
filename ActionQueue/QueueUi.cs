@@ -26,6 +26,10 @@ public sealed class QueueUi
         public string StopType { get; set; } = "None";
         public double Actions { get; set; } = 100;
         public double Minutes { get; set; } = 60;
+        /// <summary>Check GitHub for a newer version once per game start (set false to turn off).</summary>
+        public bool CheckForUpdates { get; set; } = true;
+        /// <summary>A newer version the player chose to hide the notice for.</summary>
+        public string? HiddenUpdate { get; set; }
     }
 
     /// <summary>One line of the "Stop Condition" dropdown.</summary>
@@ -54,6 +58,8 @@ public sealed class QueueUi
     private readonly Button _add;
     private readonly Button _addStart;
     private readonly Label _selectedName;
+    private readonly HBoxContainer _updateRow;
+    private readonly Button _updateLink;
     /// <summary>Mastery task table shown under the stop condition for the mastery stops (null otherwise).</summary>
     private RichTextLabel? _stopTasks;
     private ulong _stopTasksAt;
@@ -220,6 +226,25 @@ public sealed class QueueUi
         header.AddChild(_minimize);
         header.AddChild(close);
         root.AddChild(header);
+
+        // "New version available" notice: click to open the GitHub page, x to hide it for that version.
+        _updateRow = new HBoxContainer { Visible = false };
+        _updateRow.AddThemeConstantOverride("separation", 6);
+        _updateLink = GameStyle.Variation(new Button { Flat = true, FocusMode = Control.FocusModeEnum.None, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+            Alignment = HorizontalAlignment.Left, MouseDefaultCursorShape = Control.CursorShape.PointingHand }, GameStyle.SmallButton);
+        _updateLink.Flat = true;
+        _updateLink.AddThemeColorOverride("font_color", Accent);
+        _updateLink.AddThemeColorOverride("font_hover_color", new Color(1f, 0.85f, 0.45f));
+        _updateLink.Pressed += () => OS.ShellOpen(UpdateCheck.RepoUrl);
+        _updateRow.AddChild(_updateLink);
+        var hideUpdate = SmallButton("x", "", () =>
+        {
+            _settings.HiddenUpdate = UpdateCheck.NewerVersion;
+            SaveSettings();
+            _updateRow!.Visible = false;
+        });
+        _updateRow.AddChild(hideUpdate);
+        root.AddChild(_updateRow);
 
         _status = new Label { AutowrapMode = TextServer.AutowrapMode.WordSmart, CustomMinimumSize = new Vector2(PanelWidth - 40, 0) };
         _status.AddThemeColorOverride("font_color", Muted);
@@ -683,6 +708,17 @@ public sealed class QueueUi
         }
     }
 
+    /// <summary>Starts the once-per-start version check and shows the notice when a newer version exists.</summary>
+    private void UpdateNotice()
+    {
+        if (!_settings.CheckForUpdates) { _updateRow.Visible = false; return; }
+        UpdateCheck.StartOnce();
+        string? newer = UpdateCheck.NewerVersion;
+        bool show = newer != null && newer != _settings.HiddenUpdate;
+        if (show) _updateLink.Text = $"Action Queue v{newer} is available on GitHub (you have v{ModEntry.Version})";
+        if (_updateRow.Visible != show) _updateRow.Visible = show;
+    }
+
     /// <summary>Fills the picker's mastery task table (called on change and about once a second).</summary>
     private void RefreshStopTasks()
     {
@@ -802,6 +838,7 @@ public sealed class QueueUi
         }
         if (!inGame) return;
         UpdateHover();
+        UpdateNotice();
         if (_stopTasks != null && _stopTasks.IsVisibleInTree() && Time.GetTicksMsec() - _stopTasksAt > 1000) RefreshStopTasks();
         var screen = Layer.GetViewport().GetVisibleRect().Size;
 

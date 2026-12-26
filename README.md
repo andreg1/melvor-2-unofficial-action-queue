@@ -102,6 +102,12 @@ Footer controls:
 
 How the queue behaves:
 - If an entry can't start (missing materials, level too low), the queue skips it and shows why.
+- **New versions:** once per game start the mod reads the latest version number from this GitHub
+  repo (nothing about you or your save is sent). If it's newer, a gold line in the panel says so:
+  click it to open this page, or `x` to hide it for that version. Updating stays manual (download,
+  then run `build.ps1`). To turn the check off, set `"CheckForUpdates": false` in `ui.json` in the
+  mod's data folder (the game's user data folder, under `mods\ActionQueue`; the mod logs the
+  exact path at startup).
 - **Pause** (and Clear, or loading a saved queue over it) also stops what the queue was doing in the game.
 - If you start a different action by hand, the queue pauses and won't fight you.
 - Pausing keeps the current entry's counted progress (actions, minutes, or goals like Products
