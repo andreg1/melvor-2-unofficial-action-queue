@@ -34,7 +34,7 @@ internal sealed class SelfTest
     private ActionComponent? _liveComponent;
     private object? _liveTarget;
     private IActionAdapter? _liveAdapter;
-    private bool _panelWasOpen;
+    private bool _wasMinimized;
 
     public static SelfTest? TryCreate(QueueManager m, QueueUi ui)
     {
@@ -92,8 +92,8 @@ internal sealed class SelfTest
                     Check(_m.ActionEventsSeen > 0, $"ActionPerformed events counted ({_m.ActionEventsSeen} so far)");
                 else
                     Warn("no action running, so action counting can't be observed");
-                _panelWasOpen = _ui.PanelOpen;
-                _ui.SetPanelOpen(true, persist: false);
+                _wasMinimized = _ui.Minimized;
+                _ui.SetMinimized(false, persist: false);
                 Enter(Phase.Screenshot);
                 break;
 
@@ -186,10 +186,8 @@ internal sealed class SelfTest
     {
         var screen = _ui.Layer.GetViewport().GetVisibleRect().Size;
         Check(_ui.Layer.IsInsideTree(), "overlay layer is in the scene tree");
-        var t = _ui.ToggleRect;
         var p = _ui.PanelRect;
-        Line($"screen {screen.X}x{screen.Y}, toggle at {t.Position} size {t.Size}, panel at {p.Position} size {p.Size}");
-        Check(t.Size.X > 0 && new Rect2(Vector2.Zero, screen).Encloses(t), "toggle button is fully on screen");
+        Line($"screen {screen.X}x{screen.Y}, panel at {p.Position} size {p.Size}");
         Check(p.Size.X > 0 && p.Position.X >= 0 && p.Position.Y >= 0 && p.End.X <= screen.X + 1, "panel is on screen");
     }
 
@@ -257,7 +255,7 @@ internal sealed class SelfTest
 
     private void Finish()
     {
-        _ui.SetPanelOpen(_panelWasOpen, persist: false);
+        _ui.SetMinimized(_wasMinimized, persist: false);
         Line($"RESULT: {_pass} passed, {_fail} failed, {_warn} warnings");
         try { File.WriteAllText(Path.Combine(_dir, "selftest_result.txt"), _report.ToString()); }
         catch (Exception e) { ModEntry.LogError($"could not write self-test report: {e.Message}"); }

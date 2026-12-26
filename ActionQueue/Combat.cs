@@ -1,0 +1,288 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using GamesByMalcs.Melvor2;
+using GamesByMalcs.Melvor2.Components.Actions;
+using GamesByMalcs.Melvor2.Components.CombatAreas;
+using GamesByMalcs.Melvor2.Components.SlayerTasks;
+using GamesByMalcs.Melvor2.Conditions;
+using GamesByMalcs.Melvor2.Data;
+using GamesByMalcs.Melvor2.Entities.Combat;
+using GamesByMalcs.Melvor2.Entities.Slayer;
+
+namespace ActionQueue;
+
+public enum CombatKind { Monster, Dungeon, Slayer }
+
+/// <summary>
+/// A combat queue target: one enemy in a combat area, a dungeon, or a slayer master's tasks.
+/// Instances are cached per key (the queue compares targets by reference).
+/// </summary>
+public sealed class CombatTarget
+{
+    public required CombatKind Kind { get; init; }
+    public required string Key { get; init; }
+    public CombatArea? Area { get; init; }
+    public Enemy? Enemy { get; init; }
+    public Dungeon? Dungeon { get; init; }
+    public ActiveSlayerMaster? Master { get; init; }
+    /// <summary>Slayer: the task enemy the queue last sent the player to (to follow the next task).</summary>
+    internal Enemy? LastTask;
+}
+
+/// <summary>
+/// Drives CombatActionComponent. The game starts combat when an area/enemy or dungeon is selected
+/// (CombatAreasComponent.AreaSelected → TryStart) and unselects it when combat stops.
+/// </summary>
+internal sealed class CombatAdapter : IActionAdapter
+{
+    /// <summary>The bound game (set by QueueManager), for slayer masters, which live on another entity.</summary>
+    internal static Game? Game;
+
+    private static readonly Dictionary<string, CombatTarget> s_cache = new();
+    private static object? s_cacheOwner;
+
+    public bool Handles(ActionComponent c) => c is CombatActionComponent;
+
+    private static CombatAreasComponent Areas(ActionComponent c) => ((CombatEntity)c.Entity).Areas;
+
+    internal static IEnumerable<ActiveSlayerMaster> Masters()
+        => Game?.Entities.GetAllObjects().OfType<SlayerEntity>().FirstOrDefault()?.Tasks.ActiveMasters.Values
+           ?? Enumerable.Empty<ActiveSlayerMaster>();
+
+    private static CombatTarget Cached(CombatAreasComponent areas, string key, Func<CombatTarget> create)
+    {
+        lock (s_cache)
+        {
+            if (!ReferenceEquals(s_cacheOwner, areas)) { s_cache.Clear(); s_cacheOwner = areas; } // new save
+            if (!s_cache.TryGetValue(key, out var t)) s_cache[key] = t = create();
+            return t;
+        }
+    }
+
+    private static CombatTarget MonsterTarget(CombatAreasComponent areas, CombatArea area, Enemy enemy)
+    {
+        string key = $"enemy:{area.Id}|{enemy.Id}";
+        return Cached(areas, key, () => new CombatTarget { Kind = CombatKind.Monster, Key = key, Area = area, Enemy = enemy });
+    }
+
+    private static CombatTarget DungeonTarget(CombatAreasComponent areas, Dungeon dungeon)
+    {
+        string key = $"dungeon:{dungeon.Id}";
+        return Cached(areas, key, () => new CombatTarget { Kind = CombatKind.Dungeon, Key = key, Dungeon = dungeon });
+    }
+
+    private static CombatTarget SlayerTarget(CombatAreasComponent areas, ActiveSlayerMaster master)
+    {
+        string key = $"slayer:{master.Data.Id}";
+        return Cached(areas, key, () => new CombatTarget { Kind = CombatKind.Slayer, Key = key, Master = master });
+    }
+
+    public object? GetActiveTarget(ActionComponent c)
+    {
+        var areas = Areas(c);
+        return areas.CurrentArea?.Area switch
+        {
+            Dungeon d => DungeonTarget(areas, d),
+            CombatArea a when areas.SelectedEnemy is { } enemy => MonsterTarget(areas, a, enemy),
+            _ => null,
+        };
+    }
+
+    public string GetKey(object t) => ((CombatTarget)t).Key;
+
+    public object? FindTarget(ActionComponent c, string key)
+    {
+        var areas = Areas(c);
+        int colon = key.IndexOf(':');
+        if (colon < 0) return null;
+        string kind = key[..colon], rest = key[(colon + 1)..];
+        switch (kind)
+        {
+            case "enemy":
+                var parts = rest.Split('|');
+                if (parts.Length != 2) return null;
+                if (areas.ActiveAreas.Keys.FirstOrDefault(a => a.Id == parts[0]) is not CombatArea area) return null;
+                var enemy = area.Enemies.FirstOrDefault(x => x.Id == parts[1]);
+                return enemy != null ? MonsterTarget(areas, area, enemy) : null;
+            case "dungeon":
+                return areas.ActiveAreas.Keys.FirstOrDefault(a => a.Id == rest) is Dungeon d ? DungeonTarget(areas, d) : null;
+            case "slayer":
+                var master = Masters().FirstOrDefault(m => m.Data.Id == rest);
+                return master != null ? SlayerTarget(areas, master) : null;
+        }
+        return null;
+    }
+
+    public IEnumerable<object> AllTargets(ActionComponent c)
+    {
+        var areas = Areas(c);
+        var list = new List<object>();
+        foreach (var active in areas.ActiveAreas.Values)
+            if (active.Area is CombatArea area)
+                foreach (var enemy in area.Enemies)
+                    list.Add(MonsterTarget(areas, area, enemy));
+        foreach (var active in areas.ActiveAreas.Values)
+            if (active.Area is Dungeon dungeon)
+                list.Add(DungeonTarget(areas, dungeon));
+        foreach (var master in Masters())
+            list.Add(SlayerTarget(areas, master));
+        return list;
+    }
+
+    public IDescribedObject? Describe(object t)
+    {
+        var ct = (CombatTarget)t;
+        return ct.Kind switch
+        {
+            CombatKind.Monster => ct.Enemy,
+            CombatKind.Dungeon => ct.Dungeon,
+            _ => ct.Master!.Data,
+        };
+    }
+
+    public string Name(object t)
+    {
+        var ct = (CombatTarget)t;
+        return ct.Kind switch
+        {
+            CombatKind.Monster => $"{ct.Enemy!.DisplayName.Text} ({ct.Area!.DisplayName.Text})",
+            CombatKind.Dungeon => $"Dungeon: {ct.Dungeon!.DisplayName.Text}",
+            _ => $"Slayer tasks: {ct.Master!.Data.DisplayName.Text}",
+        };
+    }
+
+    public string CountLabel(object t) => ((CombatTarget)t).Kind switch
+    {
+        CombatKind.Monster => "Kills",
+        CombatKind.Dungeon => "Dungeon Completions",
+        _ => "Slayer Tasks Completed",
+    };
+
+    public string CountNoun(object t) => ((CombatTarget)t).Kind switch
+    {
+        CombatKind.Monster => "kills",
+        CombatKind.Dungeon => "completions",
+        _ => "tasks",
+    };
+
+    private static bool Met(ConditionGroup? group) => group == null || group.AreMet;
+
+    public Adapters.Availability? AvailabilityOf(object t)
+    {
+        var ct = (CombatTarget)t;
+        switch (ct.Kind)
+        {
+            case CombatKind.Monster:
+                if (!Met(ct.Area!.DisplayRequirements) || !Met(ct.Enemy!.DisplayRequirements)) return Adapters.Availability.Hidden;
+                return Met(ct.Area.UnlockRequirements) && Met(ct.Enemy.Requirements) ? Adapters.Availability.Unlocked : Adapters.Availability.Locked;
+            case CombatKind.Dungeon:
+                if (!Met(ct.Dungeon!.DisplayRequirements)) return Adapters.Availability.Hidden;
+                return Met(ct.Dungeon.UnlockRequirements) ? Adapters.Availability.Unlocked : Adapters.Availability.Locked;
+            default:
+                return Met(ct.Master!.Data.UnlockRequirements) ? Adapters.Availability.Unlocked : Adapters.Availability.Locked;
+        }
+    }
+
+    public bool IsActive(ActionComponent c, object t)
+    {
+        var ct = (CombatTarget)t;
+        var areas = Areas(c);
+        switch (ct.Kind)
+        {
+            case CombatKind.Monster:
+                return ReferenceEquals(areas.CurrentArea?.Area, ct.Area) && ReferenceEquals(areas.SelectedEnemy, ct.Enemy);
+            case CombatKind.Dungeon:
+                return ReferenceEquals(areas.CurrentArea?.Area, ct.Dungeon);
+            default:
+                var task = ct.Master!.CurrentTask;
+                var fighting = areas.SelectedEnemy;
+                // Right after a task completes the old enemy is still selected until Maintain moves on.
+                return fighting != null && task != null && (ReferenceEquals(fighting, task) || ReferenceEquals(fighting, ct.LastTask));
+        }
+    }
+
+    public void Start(ActionComponent c, object t)
+    {
+        var ct = (CombatTarget)t;
+        var areas = Areas(c);
+        switch (ct.Kind)
+        {
+            case CombatKind.Monster:
+                areas.SelectEnemy(ct.Area!, ct.Enemy!);
+                break;
+            case CombatKind.Dungeon:
+                areas.SelectDungeon(ct.Dungeon!);
+                break;
+            default:
+                var master = ct.Master!;
+                if (master.CurrentTask == null) master.StartInitialTask();
+                if (master.CurrentTask is not { } task) return; // no enemy available: the start fails
+                ct.LastTask = task;
+                areas.SelectEnemy(master.GetCurrentTaskArea(task), task);
+                break;
+        }
+    }
+
+    /// <summary>
+    /// Slayer rules: reroll while the task is a "don't fight" monster, then extend it if it's an "extend" one
+    /// (both cost the master's currency). Returns why the entry can't go on, or null.
+    /// </summary>
+    internal static string? ApplySlayerRules(CombatTarget t, SlayerRules? rules)
+    {
+        if (t.Kind != CombatKind.Slayer) return null;
+        var master = t.Master!;
+        if (master.CurrentTask == null) master.StartInitialTask();
+        if (rules == null || rules.IsEmpty || master.CurrentTask == null) return null;
+        var wallet = Game?.Entities.GetAllObjects().OfType<SlayerEntity>().FirstOrDefault()?.Tasks.Wallet;
+        bool CanPay(GamesByMalcs.Melvor2.Data.Currencies.CurrencyQuantity cost)
+            => wallet == null || wallet.GetQuantity(cost.Currency) >= cost.Quantity;
+
+        var skip = new HashSet<string>(rules.Skip);
+        if (skip.Contains(master.CurrentTask.Id))
+        {
+            bool anyAllowed = master.Data.Areas.SelectMany(a => a.Enemies)
+                .Any(e => !skip.Contains(e.Id) && !master.IsEnemyBlocked(e));
+            if (!anyAllowed) return "every monster this master gives is on the don't-fight list";
+            // If auto-slayer already sent the fight to this monster, Maintain follows the reroll from it.
+            t.LastTask = master.CurrentTask;
+            for (int i = 0; i < 200 && master.CurrentTask is { } task && skip.Contains(task.Id); i++)
+            {
+                var cost = master.Stats.RerollCost.Value;
+                if (!CanPay(cost)) return $"not enough {cost.Currency.DisplayName.Text} to reroll the slayer task";
+                master.RerollTask();
+            }
+            if (master.CurrentTask is { } still && skip.Contains(still.Id)) return "rerolls kept landing on don't-fight monsters";
+        }
+
+        if (master.CurrentTask is { } current && !master.IsTaskExtended && rules.Extend.Contains(current.Id)
+            && CanPay(master.Stats.ExtensionCost.Value))
+            master.ExtendTask(); // can't afford it: fight the normal length
+        return null;
+    }
+
+    /// <summary>The monsters a slayer master can give as tasks (for the rules picker).</summary>
+    internal static List<Enemy> MasterEnemies(ActiveSlayerMaster master)
+        => master.Data.Areas.SelectMany(a => a.Enemies).Distinct().ToList();
+
+    /// <summary>Slayer: after a task completes the game picks the next one; go and fight it.</summary>
+    public void Maintain(ActionComponent c, object t)
+    {
+        var ct = (CombatTarget)t;
+        if (ct.Kind != CombatKind.Slayer || !c.IsStarted) return;
+        var areas = Areas(c);
+        var master = ct.Master!;
+        if (master.CurrentTask is not { } task)
+        {
+            c.TryStop(force: true); // the master has no more tasks to give
+            return;
+        }
+        var fighting = areas.SelectedEnemy;
+        if (ReferenceEquals(fighting, task)) { ct.LastTask = task; return; } // auto-slayer already moved on
+        if (fighting != null && ReferenceEquals(fighting, ct.LastTask))
+        {
+            ct.LastTask = task;
+            areas.SelectEnemy(master.GetCurrentTaskArea(task), task);
+        }
+    }
+}

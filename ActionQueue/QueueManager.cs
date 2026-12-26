@@ -44,6 +44,12 @@ public sealed class QueueManager
     private bool _resumePending;
     private bool _resumeFailed;
 
+    // Combat: the game doesn't publish ActionPerformed for fights, so kills/completions/tasks are counted here.
+    private GamesByMalcs.Melvor2.Entities.Combat.CombatEntity? _combat;
+    private GamesByMalcs.Melvor2.Components.SlayerTasks.SlayerTasksComponent? _slayer;
+    /// <summary>Label of the combat entry the player died in (set by the death event, handled on the next tick).</summary>
+    private string? _diedFighting;
+
     public IReadOnlyList<QueueEntry> Entries => _entries;
     public int CurrentIndex { get; private set; } = -1;
     public bool Running { get; private set; }
@@ -116,6 +122,8 @@ public sealed class QueueManager
                 ModEntry.LogError("Could not find Game.EventBus; 'actions' stop conditions will not count.");
             }
 
+            CombatAdapter.Game = game;
+            SubscribeCombat(game);
             InstallTicker(game);
             SaveManager.LocalSaved += GameSavedHandler;
 
@@ -136,6 +144,8 @@ public sealed class QueueManager
             SaveManager.LocalSaved -= GameSavedHandler;
             _actionPerformed?.Unsubscribe(ActionPerformedHandler);
             _actionPerformed = null;
+            UnsubscribeCombat();
+            CombatAdapter.Game = null;
             _game = null;
             foreach (var e in _entries) e.EndRun();
             _entries.Clear();
@@ -228,6 +238,7 @@ public sealed class QueueManager
             OptionType = stop.OptionType,
             ItemId = stop.ItemId,
             StopLabel = stop.Label,
+            Slayer = target is CombatTarget { Kind: CombatKind.Slayer } && stop.Slayer is { IsEmpty: false } rules ? rules.Copy() : null,
         };
         Resolve(entry);
         return entry;
@@ -390,7 +401,7 @@ public sealed class QueueManager
             EntityId = s.EntityId, ComponentId = s.ComponentId, TargetKey = s.TargetKey,
             Label = s.Label, Kind = s.Kind, Amount = s.Amount,
             OptionType = s.OptionType, ItemId = s.ItemId, StopLabel = s.StopLabel,
-            Carried = s.Progress,
+            Carried = s.Progress, Slayer = s.Slayer,
         };
         Resolve(entry);
         return entry;
@@ -543,7 +554,34 @@ public sealed class QueueManager
 
             if (_resumePending) SettleResume();
 
+            if (_diedFighting is { } died)
+            {
+                // The game stopped combat on death; don't walk into the next entry (maybe another fight).
+                _diedFighting = null;
+                KeepOrPassCurrent();
+                Current?.EndRun();
+                Running = false;
+                Status = $"Paused: you died ({died}).";
+                Touch();
+                return;
+            }
+
             var current = Current;
+            if (current is { IsResolved: true } && current.Component!.IsStarted)
+            {
+                try
+                {
+                    // Slayer: a new task may need a reroll or an extension before Maintain goes to fight it.
+                    if (current.Target is CombatTarget { Kind: CombatKind.Slayer } slayer && current.IsRunning
+                        && CombatAdapter.ApplySlayerRules(slayer, current.Slayer) is { } refused)
+                    {
+                        current.LastError = refused;
+                        current.Component.TryStop(force: true); // the queue moves on
+                    }
+                    current.Adapter!.Maintain(current.Component, current.Target!);
+                }
+                catch (Exception e) { ModEntry.LogError($"Keeping {current.Label} going failed: {e.Message}"); }
+            }
             if (current != null && current.IsRunning)
             {
                 current.ElapsedMs += Constants.TickInterval;
@@ -635,6 +673,14 @@ public sealed class QueueManager
         var component = entry.Component!;
         try
         {
+            // Slayer: get a task the rules allow (rerolling "don't fight" monsters) before going to fight it.
+            if (entry.Target is CombatTarget { Kind: CombatKind.Slayer } slayer
+                && CombatAdapter.ApplySlayerRules(slayer, entry.Slayer) is { } refused)
+            {
+                entry.EndRun();
+                entry.LastError = refused;
+                return false;
+            }
             if (!entry.IsRunning)
                 entry.Adapter!.Start(component, entry.Target!);
         }
@@ -667,6 +713,70 @@ public sealed class QueueManager
                 cur.ActionsDone++;
                 cur.ElapsedAtLastAction = cur.ElapsedMs;
             }
+        }
+    }
+
+    // ------------------------------------------------------------------ combat counting
+
+    private void SubscribeCombat(Game game)
+    {
+        try
+        {
+            var all = game.Entities.GetAllObjects().ToList();
+            _combat = all.OfType<GamesByMalcs.Melvor2.Entities.Combat.CombatEntity>().FirstOrDefault();
+            _slayer = all.OfType<GamesByMalcs.Melvor2.Entities.Slayer.SlayerEntity>().FirstOrDefault()?.Tasks;
+            if (_combat != null)
+            {
+                _combat.Enemy.Killed += EnemyKilledHandler;
+                _combat.Areas.DungeonCompleted += DungeonCompletedHandler;
+                _combat.Action.PlayerDied += PlayerDiedHandler;
+            }
+            if (_slayer != null) _slayer.TaskCompleted += SlayerTaskCompletedHandler;
+        }
+        catch (Exception e) { ModEntry.LogError($"Couldn't hook combat events; combat counts won't work: {e.Message}"); }
+    }
+
+    private void UnsubscribeCombat()
+    {
+        if (_combat != null)
+        {
+            _combat.Enemy.Killed -= EnemyKilledHandler;
+            _combat.Areas.DungeonCompleted -= DungeonCompletedHandler;
+            _combat.Action.PlayerDied -= PlayerDiedHandler;
+            _combat = null;
+        }
+        if (_slayer != null) { _slayer.TaskCompleted -= SlayerTaskCompletedHandler; _slayer = null; }
+        _diedFighting = null;
+    }
+
+    /// <summary>Counts one for the running combat entry when <paramref name="matches"/> says the event is its own.</summary>
+    private void CountCombat(Func<CombatTarget, bool> matches)
+    {
+        lock (Sync)
+        {
+            if (Running && Current is { Target: CombatTarget t } cur && matches(t))
+            {
+                cur.ActionsDone++;
+                cur.ElapsedAtLastAction = cur.ElapsedMs;
+                Touch(throttled: true);
+            }
+        }
+    }
+
+    private void EnemyKilledHandler(object? sender, GamesByMalcs.Melvor2.Components.Characters.EnemyKilledEventArgs e)
+        => CountCombat(t => t.Kind == CombatKind.Monster && ReferenceEquals(t.Enemy, e.Enemy));
+
+    private void DungeonCompletedHandler(object? sender, GamesByMalcs.Melvor2.Components.CombatAreas.DungeonEventArgs e)
+        => CountCombat(t => t.Kind == CombatKind.Dungeon && ReferenceEquals(t.Dungeon, e.Dungeon));
+
+    private void SlayerTaskCompletedHandler(object? sender, GamesByMalcs.Melvor2.Components.SlayerTasks.TaskCompletedEventArgs e)
+        => CountCombat(t => t.Kind == CombatKind.Slayer && ReferenceEquals(t.Master!.Data, e.Master));
+
+    private void PlayerDiedHandler(object? sender, GamesByMalcs.Melvor2.Entities.Combat.PlayerDiedEventArgs e)
+    {
+        lock (Sync)
+        {
+            if (Running && Current is { Target: CombatTarget } cur) _diedFighting = cur.Label;
         }
     }
 

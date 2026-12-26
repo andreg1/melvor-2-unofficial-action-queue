@@ -43,6 +43,21 @@ public interface IActionAdapter
 
     /// <summary>Starts (or switches to) the target. Must not toggle it off if it is already running.</summary>
     void Start(ActionComponent component, object target);
+
+    /// <summary>Whether the (started) component is performing this target. Default: same object as the active target.</summary>
+    bool IsActive(ActionComponent component, object target) => ReferenceEquals(GetActiveTarget(component), target);
+
+    /// <summary>Hidden/locked state when the target's data doesn't carry it itself (null = read the data's requirements).</summary>
+    Adapters.Availability? AvailabilityOf(object target) => null;
+
+    /// <summary>Called every queue tick while this target's entry is the current one (e.g. follow a new slayer task).</summary>
+    void Maintain(ActionComponent component, object target) { }
+
+    /// <summary>What the "count" stop counts, for the stop list ("Actions Performed", "Kills"...).</summary>
+    string CountLabel(object target) => "Actions Performed";
+
+    /// <summary>Plural noun for the counter in the queue ("actions", "kills"...).</summary>
+    string CountNoun(object target) => "actions";
 }
 
 public static class Adapters
@@ -57,6 +72,7 @@ public static class Adapters
         new HuntingAdapter(),
         new AstrologyAdapter(),
         new CraftingAdapter(), // Smithing/Fletching/Crafting/... + Cooking, Firemaking, Herblore
+        new CombatAdapter(),   // monsters, dungeons, slayer tasks
     };
 
     public static IActionAdapter? For(ActionComponent component) => All.FirstOrDefault(a => a.Handles(component));
@@ -71,6 +87,7 @@ public static class Adapters
     /// </summary>
     public static Availability GetAvailability(IActionAdapter adapter, object target)
     {
+        if (adapter.AvailabilityOf(target) is { } own) return own;
         var data = adapter.Describe(target);
         if (data == null) return Availability.Unlocked;
         if (Condition(data, "DisplayRequirements") == false) return Availability.Hidden;
@@ -91,7 +108,7 @@ public static class Adapters
 
     /// <summary>True when the component is started and performing exactly this target.</summary>
     public static bool IsRunning(IActionAdapter adapter, ActionComponent component, object target)
-        => component.IsStarted && ReferenceEquals(adapter.GetActiveTarget(component), target);
+        => component.IsStarted && adapter.IsActive(component, target);
 }
 
 internal sealed class WoodcuttingAdapter : IActionAdapter

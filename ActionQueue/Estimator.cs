@@ -620,12 +620,61 @@ internal static class Estimator
             if (gained.Component is { } source && !ReferenceEquals(source, e.Component)) return null;
             return ProductPerAction(stats, stat.Item, recipe) is { } perAction ? perAction / stat.Value : null;
         }
-        switch (t.Task.Goal)
+        var goal = t.Task.Goal;
+        // Goals tied to one recipe (or constellation, thieving target) only progress on that one.
+        if (!Same(goal, "Recipe", recipe, null) || !Same(goal, "Target", recipe, null) || !Same(goal, "Constellation", recipe, null))
+            return null;
+        double perCraft = 1 / StepsPerCraft(stats);
+        switch (goal)
         {
             case GainItemGoal gain:
                 return ProductPerAction(stats, gain.Item, recipe);
+            case SpendItemGoal spend:
+                return CostPerAction(stats, spend.Item);
+            case GainCurrencyGoal gainCurrency:
+                return CurrencyPerAction(stats, gainCurrency.Currency, "CurrencyReward", "CurrencyRewards");
+            case SpendCurrencyGoal spendCurrency:
+                return CurrencyPerAction(stats, spendCurrency.Currency, "CurrencyCost");
+            case LoseItemValueGoal lose:
+            {
+                // "Input N gold worth of items": ingredient quantity x sell price.
+                double total = 0;
+                foreach (var v in Values(Prop(stats, "ItemCost")))
+                    if (v is ItemQuantity iq && (lose.Item == null || lose.Item.Id == iq.Item.Id) && iq.Item.SellsFor.Currency == lose.Currency)
+                        total += iq.Quantity * iq.Item.SellsFor.Quantity;
+                return total > 0 ? total * perCraft : null;
+            }
+            case GamesByMalcs.Melvor2.Components.Experience.ExperienceGoal:
+                return Num(Prop(Prop(stats, "Experience"), "XpToAdd")) is { } xp ? xp * perCraft : null;
+            case GamesByMalcs.Melvor2.Components.ArtisanAction.CompleteStepGoal:
+                return Same(goal, "Category", recipe, "Category") && Same(goal, "Subcategory", recipe, "Subcategory") ? 1 : null; // one step per action
             case GamesByMalcs.Melvor2.Entities.Mining.Goals.MineRockGoal:
-                return 1 / StepsPerCraft(stats); // "Break N rocks": one break per StepsPerCraft hits
+                return perCraft; // "Break N rocks": one break per StepsPerCraft hits
+            case GamesByMalcs.Melvor2.Entities.Woodcutting.Goals.CutTreeGoal:
+                return perCraft; // "Cut N trees": one tree falls per MaxHealth hits
+            case GamesByMalcs.Melvor2.Entities.Woodcutting.Goals.DamageTreeGoal:
+                return 1; // 1 damage per hit (plain: no weak spots, double damage or instant cuts)
+            case GamesByMalcs.Melvor2.Entities.Fishing.FishRecipeGoal:
+            case GamesByMalcs.Melvor2.Entities.Firemaking.BurnRecipeGoal:
+            case GamesByMalcs.Melvor2.Entities.Herblore.Goals.BrewPotionTimesGoal:
+            case GamesByMalcs.Melvor2.Entities.Astrology.Goals.StudyConstellationGoal:
+            case GamesByMalcs.Melvor2.Entities.Thieving.Goals.PickpocketTargetGoal:
+                return perCraft; // counted once per catch / burn / brew / study / completed pickpocket
+            case GamesByMalcs.Melvor2.Entities.Thieving.Goals.PickpocketTargetTypeGoal:
+                return Same(goal, "TargetType", recipe, "RecipeType", optional: false) && Same(goal, "Location", recipe, "Category") ? perCraft : null;
+            case GamesByMalcs.Melvor2.Entities.Herblore.Goals.BrewPotionCategoryGoal:
+            case GamesByMalcs.Melvor2.Entities.Herblore.Goals.BrewPotionGroupGoal:
+            {
+                // "Brew N <category / group>" counts potions made by matching recipes.
+                bool matches = goal is GamesByMalcs.Melvor2.Entities.Herblore.Goals.BrewPotionCategoryGoal
+                    ? Same(goal, "Category", recipe, "Category", optional: false)
+                    : Same(goal, "PotionGroup", recipe, "PotionGroup", optional: false);
+                if (!matches || !Same(goal, "Potency", recipe, "Potency")) return null;
+                double brewed = 0; // one potency is rolled per brew: expected quantity = sum of quantity x chance
+                foreach (var v in Values(Prop(stats, "Products")))
+                    if (v is ItemQuantityChance qc) brewed += qc.Quantity * Math.Clamp(qc.Chance, 0, 1);
+                return brewed > 0 ? brewed * perCraft : null;
+            }
             case GainItemValueGoal value:
                 // "Create N gold worth of products": product quantity x sell price.
                 if (MainProduct(stats, recipe) is not { } main) return null;
@@ -641,6 +690,31 @@ internal static class Estimator
     }
 
     private static ItemStatisticCondition? ItemStatCondition(object? condition) => condition as ItemStatisticCondition;
+
+    /// <summary>
+    /// Whether a goal's filter property matches the recipe: true when the goal leaves it unset (unless
+    /// <paramref name="optional"/> is false). <paramref name="recipeProp"/> null compares with the recipe itself.
+    /// </summary>
+    private static bool Same(object? goal, string goalProp, object? recipe, string? recipeProp, bool optional = true)
+    {
+        var wanted = Prop(goal, goalProp);
+        if (wanted == null) return optional;
+        return ReferenceEquals(wanted, recipeProp == null ? recipe : Prop(recipe, recipeProp));
+    }
+
+    /// <summary>Currency per action from a single CurrencyQuantity stat or a list of them, by name.</summary>
+    private static double? CurrencyPerAction(object? stats, object currency, params string[] props)
+    {
+        double total = 0;
+        foreach (var name in props)
+        {
+            var node = Prop(stats, name);
+            var items = Prop(node, "Values") is IEnumerable ? Values(node) : Prop(node, "Value") is { } one ? new[] { one } : Array.Empty<object>();
+            foreach (var cq in items)
+                if (ReferenceEquals(Prop(cq, "Currency"), currency) && Num(Prop(cq, "Quantity")) is { } q) total += q;
+        }
+        return total > 0 ? total / StepsPerCraft(stats) : null;
+    }
 
     /// <summary>The item a target mainly makes (recipe product, logs, ore...), or null (e.g. agility).</summary>
     public static Item? ProductItem(IActionAdapter adapter, object target)
@@ -699,6 +773,8 @@ internal static class Estimator
         string type = stats.GetType().Name;
         if (type.StartsWith("Woodcutting", StringComparison.Ordinal))
             return Math.Max(1, Num(Prop(stats, "MaxHealth")) ?? 1);
+        if (type.StartsWith("Thieving", StringComparison.Ordinal))
+            return Math.Max(1, Num(Prop(stats, "MaxStages")) ?? 1); // a pickpocket completes (XP, task count) after MaxStages successes
         if (type.StartsWith("Mining", StringComparison.Ordinal))
         {
             // Each hit adds RockBreakChance to the rock's progress; it breaks (and gives ore and XP) at

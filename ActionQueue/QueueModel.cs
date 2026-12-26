@@ -45,6 +45,17 @@ public sealed class SavedEntry
     public string? StopLabel { get; set; }
     /// <summary>Progress made before the entry was paused or saved for later (null = none).</summary>
     public SavedProgress? Progress { get; set; }
+    /// <summary>Slayer entries: monsters to reroll away from / tasks to extend.</summary>
+    public SlayerRules? Slayer { get; set; }
+}
+
+/// <summary>Slayer task rules (enemy ids): reroll a task for a "don't fight" monster, extend tasks for "extend" ones.</summary>
+public sealed class SlayerRules
+{
+    public List<string> Skip { get; set; } = new();
+    public List<string> Extend { get; set; } = new();
+    public bool IsEmpty => Skip.Count == 0 && Extend.Count == 0;
+    public SlayerRules Copy() => new() { Skip = new List<string>(Skip), Extend = new List<string>(Extend) };
 }
 
 /// <summary>Counted progress of an unfinished entry (actions, time, game goal such as Products Gained).</summary>
@@ -95,6 +106,8 @@ public sealed class QueueEntry
     public string? ItemId { get; set; }
     /// <summary>Text describing the stop condition (computed on the main thread).</summary>
     public string? StopLabel { get; set; }
+    /// <summary>Slayer entries: reroll/extend rules (null = none).</summary>
+    public SlayerRules? Slayer { get; set; }
 
     // Resolved at runtime (null when the save doesn't have this content).
     public ActionComponent? Component { get; set; }
@@ -135,7 +148,9 @@ public sealed class QueueEntry
 
     public bool IsRunning => IsResolved && Adapters.IsRunning(Adapter!, Component!, Target!);
 
-    public ExperienceComponent? Experience => (Component?.Entity as ILeveledEntity<ExperienceComponent>)?.Experience;
+    /// <summary>The skill whose level this entry tracks: the Reach Level option's skill (combat picks one), else the entry's own.</summary>
+    public ExperienceComponent? Experience => (EstimateOption as LevelStopOption)?.Experience
+        ?? (Component?.Entity as ILeveledEntity<ExperienceComponent>)?.Experience;
 
     /// <summary>
     /// Prepares the stop condition for a new run. Returns an error text when the entry shouldn't
@@ -276,8 +291,9 @@ public sealed class QueueEntry
         switch (Kind)
         {
             case StopKind.Actions:
-                return active ? $"{ActionsDone:N0}/{(int)Amount:N0} actions"
-                    : Carried is { } ca ? $"{ca.ActionsDone:N0}/{(int)Amount:N0} actions" : $"{(int)Amount:N0} actions";
+                string noun = IsResolved ? Adapter!.CountNoun(Target!) : "actions";
+                return active ? $"{ActionsDone:N0}/{(int)Amount:N0} {noun}"
+                    : Carried is { } ca ? $"{ca.ActionsDone:N0}/{(int)Amount:N0} {noun}" : $"{(int)Amount:N0} {noun}";
             case StopKind.Minutes:
                 return active ? $"{ElapsedMs / 60_000.0:0.0}/{Amount:0.#} min"
                     : Carried is { } cm ? $"{cm.ElapsedMs / 60_000.0:0.0}/{Amount:0.#} min" : $"{Amount:0.#} min";
@@ -346,9 +362,23 @@ public sealed class QueueEntry
         EntityId = EntityId, ComponentId = ComponentId, TargetKey = TargetKey,
         Label = Label, Kind = Kind, Amount = Amount,
         OptionType = OptionType, ItemId = ItemId, StopLabel = StopLabel,
-        Progress = Carried,
+        Progress = Carried, Slayer = Slayer,
     };
+
+    /// <summary>" · don't fight 3, extend 2" for slayer entries with rules, else "".</summary>
+    public string RulesText()
+    {
+        if (Slayer is not { IsEmpty: false } r) return "";
+        var parts = new List<string>();
+        if (r.Skip.Count > 0) parts.Add($"don't fight {r.Skip.Count}");
+        if (r.Extend.Count > 0) parts.Add($"extend {r.Extend.Count}");
+        return "  ·  " + string.Join(", ", parts);
+    }
 }
 
 /// <summary>What the user picked in the panel's "Stop Condition" area.</summary>
-public sealed record StopChoice(StopKind Kind, double Amount, string? OptionType, string? ItemId, string? Label);
+public sealed record StopChoice(StopKind Kind, double Amount, string? OptionType, string? ItemId, string? Label)
+{
+    /// <summary>Slayer entries: reroll/extend rules.</summary>
+    public SlayerRules? Slayer { get; init; }
+}

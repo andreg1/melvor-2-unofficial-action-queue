@@ -35,6 +35,11 @@ public static class StopOptions
         var list = new List<IStopOption>();
         try
         {
+            if (target is CombatTarget combat)
+            {
+                list.AddRange(CombatOptions(component, combat));
+                return list; // combat levels are added per combat skill above
+            }
             var fromGame = FromUntilXComponent(component, target);
             if (fromGame != null) list.AddRange(fromGame);
             else if (IsCrafting(component)) list.AddRange(CraftingOptions(component, target));
@@ -139,9 +144,79 @@ public static class StopOptions
         return result;
     }
 
+    // ------------------------------------------------------------------ combat
+
+    /// <summary>Combat skills offered as "Reach Level" stops, in the game's order (entity class names).</summary>
+    private static readonly string[] s_combatSkills =
+        { "AttackEntity", "StrengthEntity", "DefenceEntity", "HitpointsEntity", "RangedEntity", "MagicEntity", "PrayerEntity", "SlayerEntity" };
+
+    /// <summary>Level stops built for a combat skill: their key (with the skill) and the skill's name.</summary>
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LevelStopOption, Tuple<string, string>> s_skillLevels = new();
+
+    /// <summary>Drops gained / owned (the enemy's or dungeon's loot), then Reach Level for each combat skill.</summary>
+    private static IEnumerable<IStopOption> CombatOptions(ActionComponent component, CombatTarget target)
+    {
+        var items = CombatDropItems(target);
+        if (items.Count > 0)
+        {
+            yield return new GainProductStopOption(component, items, Array.Empty<Currency>());
+            yield return new OwnProductStopOption(component, items, Array.Empty<Currency>());
+        }
+        var entities = CombatAdapter.Game?.Entities.GetAllObjects().ToList() ?? new();
+        foreach (var typeName in s_combatSkills)
+        {
+            if (entities.FirstOrDefault(e => e.GetType().Name == typeName) is not { } entity) continue;
+            if (entity is not ILeveledEntity<ExperienceComponent> leveled || leveled.Experience.IsAtLevelCap) continue;
+            var option = new LevelStopOption(leveled.Experience);
+            s_skillLevels.AddOrUpdate(option, Tuple.Create($"LevelStopOption:{entity.Id}", entity.DisplayName.Text));
+            yield return option;
+        }
+    }
+
+    /// <summary>Items a combat target can drop: fixed drops and drop tables (dungeons: rewards and every enemy's loot).</summary>
+    private static List<Item> CombatDropItems(CombatTarget target)
+    {
+        var result = new List<Item>();
+        void Add(Item? item) { if (item != null && !result.Contains(item)) result.Add(item); }
+        void FromDrops(GamesByMalcs.Melvor2.Components.CombatLoot.CombatDrops? drops)
+        {
+            if (drops == null) return;
+            foreach (var fixedItem in drops.FixedItems) Add(fixedItem.Item);
+            foreach (var table in drops.ItemTables)
+                foreach (var drop in table.Table) Add(drop.Item);
+        }
+        try
+        {
+            switch (target.Kind)
+            {
+                case CombatKind.Monster:
+                    FromDrops(target.Enemy!.Drops);
+                    break;
+                case CombatKind.Dungeon:
+                    FromDrops(target.Dungeon!.Rewards);
+                    foreach (var group in target.Dungeon.Enemies)
+                        foreach (var weighted in group.Enemies) FromDrops(weighted.Enemy.Drops);
+                    break;
+                case CombatKind.Slayer:
+                    if (target.Master!.CurrentTask is { } task) FromDrops(task.Drops); // the current task's enemy
+                    break;
+            }
+        }
+        catch (Exception e) { ModEntry.LogError($"Reading combat drops failed: {e.Message}"); }
+        return result;
+    }
+
     // ------------------------------------------------------------------ settings round-trip
 
-    public static string TypeKey(IStopOption option) => option.GetType().Name;
+    /// <summary>Saved id of an option: its class name (combat level stops add the skill).</summary>
+    public static string TypeKey(IStopOption option)
+        => option is LevelStopOption l && s_skillLevels.TryGetValue(l, out var skill) ? skill.Item1 : option.GetType().Name;
+
+    /// <summary>Name for the stop list: the game's, with the skill for combat level stops ("Reach Attack Level").</summary>
+    public static string Label(IStopOption option)
+        => option is LevelStopOption l && s_skillLevels.TryGetValue(l, out var skill)
+            ? $"Reach {skill.Item2} Level"
+            : option.DisplayName.Text;
 
     /// <summary>Reads the user's settings out of an option: (amount, item/currency id).</summary>
     public static (double amount, string? itemId) Extract(IStopOption option)
@@ -205,7 +280,7 @@ public static class StopOptions
             case BaseRecipeCreationsStopOption r:
                 return $"{name}: {r.Count:N0}";
             case LevelStopOption l:
-                return $"{name} {l.Level}";
+                return $"{Label(l)} {l.Level}";
             case ItemCurrencyQuantityStopOption q:
                 string what = q.IsItemSelected ? NameOf(q.SelectedItem) : NameOf(q.SelectedCurrency);
                 return $"{name}: {q.Quantity:N0} {what}";

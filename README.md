@@ -35,7 +35,7 @@ Built against game version **0.11.9-alpha.7**.
    `-ExecutionPolicy Bypass` stops Windows from blocking scripts that came from a downloaded ZIP.
    On its first run, `patch.ps1` downloads [Mono.Cecil](https://github.com/jbevain/cecil) 0.11.6 from
    nuget.org and checks its SHA-256 before using it.
-4. **Start the game** and load your character. A **Queue** button appears in the bottom-left corner.
+4. **Start the game** and load your character. The Action Queue panel appears, minimized.
 
 If a script fails with "access denied", run PowerShell as administrator and try again.
 
@@ -46,7 +46,7 @@ files). Close the game and run `patch.ps1` again. It detects the new original an
 
 ## Use
 
-A **Queue** button appears in the bottom-left corner. Drag it to move it, and click it to open the panel.
+The panel appears minimized each time you load a character. Drag its title to move it, and press **+** to expand it.
 
 1. Choose a skill and what to do in the two dropdowns at the top of the panel. Adding an entry never
    interrupts what you're doing.
@@ -98,7 +98,7 @@ Footer controls:
   - pick a saved queue and press **Load** to replace the current queue with it, or **Append** to add it to the end.
   - **Delete** (click twice) removes a saved queue.
   - Saved queues are shared by all your characters (`saved_queues.json`).
-- **–** (next to X) minimizes the panel to just the status, the current entry's progress and Pause/Skip. **+** expands it again.
+- **–** (top right) minimizes the panel to just the status, the current entry's progress and Pause/Skip. **+** expands it again.
 
 How the queue behaves:
 - If an entry can't start (missing materials, level too low), the queue skips it and shows why.
@@ -133,7 +133,32 @@ How the queue behaves:
 Supported skills:
 - Gathering: Woodcutting, Mining, Fishing, Thieving, Agility, Hunting, Astrology.
 - Crafting: every Artisan skill, Cooking, Firemaking and Herblore.
-- Combat is not supported yet.
+- Combat: single monsters, dungeons and slayer tasks (see below).
+
+Combat:
+- Pick **Combat** as the skill. The target list has every monster as "Enemy (Area)", then every
+  dungeon ("Dungeon: …"), then every slayer master ("Slayer tasks: …"). Monsters show the
+  Completion Log check/cross for enemies you've killed before.
+- Stop conditions: **Kills** (dungeons: **Dungeon Completions**; slayer: **Slayer Tasks Completed**),
+  **Reach \<skill\> Level** for each combat skill (Attack, Strength, Defence, Hitpoints, Ranged, Magic,
+  Prayer, Slayer), and **Products Gained / Owned** for the enemy's or dungeon's drops. There's no
+  time stop for combat.
+- **Slayer tasks** fight the master's current task (asking for one if there's none) and move on to
+  each new task by themselves, with or without the game's auto-slayer.
+- **Slayer task rules:** picking a slayer master shows its monsters with two checkboxes.
+  - **Don't fight:** if the task is that monster, the queue rerolls it (paying the reroll cost) until it
+    gets one that isn't on the list. If you can't afford a reroll, or every monster is on the list,
+    the entry is skipped and the row says why.
+  - **Extend:** tasks for that monster are extended once (paying the extension cost). If you can't
+    afford it, the task runs at its normal length.
+  - Your picks are remembered per master and saved with each entry; the row shows e.g.
+    "don't fight 3, extend 2".
+- **If you die**, the queue pauses ("Paused: you died …") instead of starting the next entry.
+  Check your food and gear, then press Start.
+- A monster entry pauses the queue if the game's auto-slayer switches you to another enemy (it
+  looks like you picked another enemy). Use a slayer entry for slayer tasks.
+- Combat times are measured only: an entry shows "?" until it has run a few kills (or a fight
+  against that enemy was measured before).
 
 Each character's queue is saved to
 `%APPDATA%\Games By Malcs\Melvor Idle 2\mods\ActionQueue\queue_<character>.json`.

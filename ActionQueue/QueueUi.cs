@@ -15,11 +15,8 @@ public sealed class QueueUi
 {
     private sealed class UiSettings
     {
-        public float ToggleX { get; set; } = -1;
-        public float ToggleY { get; set; } = -1;
         public float PanelX { get; set; } = -1;
         public float PanelY { get; set; } = -1;
-        public bool PanelOpen { get; set; }
         public bool Minimized { get; set; }
         public string? Skill { get; set; }
         /// <summary>"None", "Actions", "Minutes" or a game option class name.</summary>
@@ -30,6 +27,8 @@ public sealed class QueueUi
         public bool CheckForUpdates { get; set; } = true;
         /// <summary>A newer version the player chose to hide the notice for.</summary>
         public string? HiddenUpdate { get; set; }
+        /// <summary>Slayer reroll/extend picks per slayer master id (used for new slayer entries).</summary>
+        public Dictionary<string, SlayerRules> SlayerRules { get; set; } = new();
     }
 
     /// <summary>One line of the "Stop Condition" dropdown.</summary>
@@ -48,11 +47,12 @@ public sealed class QueueUi
 
     public CanvasLayer Layer { get; }
 
-    private readonly Button _toggle;
     private readonly PanelContainer _panel;
     private readonly Label _status;
     private readonly OptionButton _stop;
     private readonly VBoxContainer _stopForm;
+    /// <summary>Slayer entries: "Don't fight" / "Extend" checklist for the master's monsters.</summary>
+    private readonly VBoxContainer _slayerBox;
     private readonly List<StopEntry> _stopEntries = new();
     private (object? component, object? target) _stopFor;
     private readonly Button _add;
@@ -124,26 +124,8 @@ public sealed class QueueUi
 
         Layer = new CanvasLayer { Layer = 100, Name = "ActionQueueLayer" };
 
-        // ---------------------------------------------------------------- toggle button
-        _toggle = new Button { Text = "Queue", FocusMode = Control.FocusModeEnum.None };
-        GameStyle.UseTheme(_toggle);
-        if (GameStyle.Theme != null) GameStyle.Variation(_toggle, GameStyle.Button);
-        else
-        {
-            _toggle.AddThemeStyleboxOverride("normal", MakeBox(new Color(0.13f, 0.14f, 0.18f, 0.92f), 6, 6));
-            _toggle.AddThemeStyleboxOverride("hover", MakeBox(new Color(0.20f, 0.22f, 0.28f, 0.95f), 6, 6));
-            _toggle.AddThemeStyleboxOverride("pressed", MakeBox(new Color(0.20f, 0.22f, 0.28f, 0.95f), 6, 6));
-        }
-        MakeDraggable(_toggle, _toggle, isToggle: true);
-        _toggle.Pressed += () =>
-        {
-            if (_suppressTogglePress) { _suppressTogglePress = false; return; }
-            SetPanelOpen(!_panel!.Visible);
-        };
-        Layer.AddChild(_toggle);
-
         // ---------------------------------------------------------------- panel
-        _panel = new PanelContainer { Visible = false, CustomMinimumSize = new Vector2(PanelWidth, 0) };
+        _panel = new PanelContainer { CustomMinimumSize = new Vector2(PanelWidth, 0) };
         GameStyle.UseTheme(_panel);
         _panel.AddThemeStyleboxOverride("panel", GameStyle.Frame() ?? MakeBox(new Color(0.10f, 0.11f, 0.14f, 0.97f), 8, 12));
         Layer.AddChild(_panel);
@@ -211,20 +193,17 @@ public sealed class QueueUi
             title.AddThemeFontSizeOverride("font_size", 20);
             title.AddThemeColorOverride("font_color", Accent);
         }
-        MakeDraggable(title, _panel, isToggle: false);
+        MakeDraggable(title, _panel);
         // Keep the banner centred: equal flexible space on both sides, the close button on the right.
         var leftPad = new Control { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, MouseFilter = Control.MouseFilterEnum.Ignore };
         var rightPad = new Control { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, MouseFilter = Control.MouseFilterEnum.Ignore };
-        header.AddChild(new Control { CustomMinimumSize = new Vector2(70, 0), MouseFilter = Control.MouseFilterEnum.Ignore }); // balances the two buttons
+        header.AddChild(new Control { CustomMinimumSize = new Vector2(32, 0), MouseFilter = Control.MouseFilterEnum.Ignore }); // balances the minimize button
         header.AddChild(leftPad);
         header.AddChild(titleBox);
         header.AddChild(rightPad);
-        var close = GameStyle.Variation(new Button { Text = "X", FocusMode = Control.FocusModeEnum.None, CustomMinimumSize = new Vector2(32, 32), SizeFlagsVertical = Control.SizeFlags.ShrinkCenter }, GameStyle.CloseButton);
-        close.Pressed += () => SetPanelOpen(false);
         _minimize = GameStyle.Variation(new Button { Text = "–", FocusMode = Control.FocusModeEnum.None, CustomMinimumSize = new Vector2(32, 32), SizeFlagsVertical = Control.SizeFlags.ShrinkCenter }, GameStyle.SmallButton);
         _minimize.Pressed += () => SetMinimized(!_settings.Minimized);
         header.AddChild(_minimize);
-        header.AddChild(close);
         root.AddChild(header);
 
         // "New version available" notice: click to open the GitHub page, x to hide it for that version.
@@ -296,6 +275,10 @@ public sealed class QueueUi
         _stopForm = new VBoxContainer();
         root.AddChild(_stopForm);
         _fullOnly.Add(_stopForm);
+
+        _slayerBox = new VBoxContainer();
+        root.AddChild(_slayerBox);
+        _fullOnly.Add(_slayerBox);
 
         _selectedName = new Label { Text = "Selected: nothing yet", ClipText = true };
         _selectedName.AddThemeFontSizeOverride("font_size", 13);
@@ -395,15 +378,14 @@ public sealed class QueueUi
         _fullOnly.Add(_clear);
         _fullOnly.Add(_savedToggle);
 
-        _panel.Visible = _settings.PanelOpen;
         ApplyMinimized();
     }
 
     /// <summary>Minimized: just the title, status, current progress and Pause/Skip.</summary>
-    private void SetMinimized(bool minimized)
+    public void SetMinimized(bool minimized, bool persist = true)
     {
         _settings.Minimized = minimized;
-        SaveSettings();
+        if (persist) SaveSettings();
         ApplyMinimized();
         _seenRevision = -1;
         if (!minimized) _rowsSignature = "\u0001";
@@ -452,10 +434,13 @@ public sealed class QueueUi
         if (comp == null || adapter == null) return;
         // Completion log: each product gets the game's check (found) or cross (not found yet).
         GamesByMalcs.Melvor2.Components.ItemCompletion.ItemCompletionComponent? log = null;
+        GamesByMalcs.Melvor2.Components.EnemyCompletion.EnemyCompletionComponent? enemyLog = null;
         try
         {
-            log = _manager.BoundGame?.Entities.GetAllObjects()
-                .OfType<GamesByMalcs.Melvor2.Entities.CompletionLog.CompletionLogEntity>().FirstOrDefault()?.ItemCompletion;
+            var completion = _manager.BoundGame?.Entities.GetAllObjects()
+                .OfType<GamesByMalcs.Melvor2.Entities.CompletionLog.CompletionLogEntity>().FirstOrDefault();
+            log = completion?.ItemCompletion;
+            enemyLog = completion?.EnemyCompletion;
         }
         catch (Exception) { /* indicator is optional */ }
 
@@ -466,7 +451,15 @@ public sealed class QueueUi
             if (availability == Adapters.Availability.Hidden) continue;
             string name = adapter.Name(t);
             bool isNew = false, tracked = false;
-            if (log != null && Estimator.ProductItem(adapter, t) is { IgnoreCompletion: false } product)
+            if (t is CombatTarget ct)
+            {
+                // Monsters: the Completion Log's enemy entry (killed before or not).
+                if (enemyLog != null && ct.Kind == CombatKind.Monster && !ct.Enemy!.IgnoreCompletion)
+                {
+                    try { isNew = !enemyLog.IsEnemyComplete(ct.Enemy); tracked = true; } catch (Exception) { }
+                }
+            }
+            else if (log != null && Estimator.ProductItem(adapter, t) is { IgnoreCompletion: false } product)
             {
                 try { isNew = !log.IsItemFound(product); tracked = true; } catch (Exception) { }
             }
@@ -501,6 +494,7 @@ public sealed class QueueUi
         _selectedName.Text = name != null ? $"Selected: {name}" : "Selected: nothing yet";
         if (!force && ReferenceEquals(_stopFor.component, comp) && ReferenceEquals(_stopFor.target, target)) return;
         _stopFor = (comp, target);
+        BuildSlayerRules(target as CombatTarget);
 
         // Remember what the user had so it carries over to the new recipe.
         var previous = SelectedStop;
@@ -514,9 +508,9 @@ public sealed class QueueUi
         {
             var options = StopOptions.Build(comp, target);
             foreach (var o in options)
-                _stopEntries.Add(new StopEntry(StopOptions.TypeKey(o), o.DisplayName.Text, StopKind.GameOption, o));
+                _stopEntries.Add(new StopEntry(StopOptions.TypeKey(o), StopOptions.Label(o), StopKind.GameOption, o));
             if (!options.Any(o => o is GamesByMalcs.Melvor2.Components.ActionUntilX.BaseRecipeCreationsStopOption))
-                _stopEntries.Add(new StopEntry("Actions", "Actions Performed", StopKind.Actions, null));
+                _stopEntries.Add(new StopEntry("Actions", Adapters.For(comp)?.CountLabel(target) ?? "Actions Performed", StopKind.Actions, null));
 
             if (MasteryStops.Guild(comp) != null)
             {
@@ -534,7 +528,8 @@ public sealed class QueueUi
                 }
             }
         }
-        _stopEntries.Add(new StopEntry("Minutes", "Time (minutes)", StopKind.Minutes, null));
+        if (target is not CombatTarget) // combat: kills, levels and drops only
+            _stopEntries.Add(new StopEntry("Minutes", "Time (minutes)", StopKind.Minutes, null));
         foreach (var e in _stopEntries) _stop.AddItem(e.Label);
         UpdateStopEstimates();
 
@@ -665,11 +660,100 @@ public sealed class QueueUi
         SyncOptionAmount();
         var choice = CurrentStopChoice(out var problem);
         if (choice == null) { Flash(problem ?? "Invalid stop condition."); return; }
+        if (target is CombatTarget { Kind: CombatKind.Slayer } slayer && RulesFor(slayer) is { IsEmpty: false } rules)
+            choice = choice with { Slayer = rules };
         string added = _manager.AddTarget(comp, target, choice, atStart);
         if (SelectedStop?.Option is { IsConfigurationValid: false })
             added += ". Already met right now: it runs only if earlier entries change that, otherwise it's skipped.";
         Flash(added);
     }
+
+    private SlayerRules RulesFor(CombatTarget slayer)
+    {
+        string id = slayer.Master!.Data.Id;
+        if (!_settings.SlayerRules.TryGetValue(id, out var rules)) _settings.SlayerRules[id] = rules = new SlayerRules();
+        return rules;
+    }
+
+    /// <summary>
+    /// Slayer targets: a checklist of the master's monsters. "Don't fight" rerolls a task for that monster,
+    /// "Extend" extends its task (both cost the master's currency). Picks are remembered per master.
+    /// </summary>
+    private void BuildSlayerRules(CombatTarget? target)
+    {
+        foreach (var child in _slayerBox.GetChildren())
+        {
+            _slayerBox.RemoveChild(child);
+            child.QueueFree();
+        }
+        if (target is not { Kind: CombatKind.Slayer } slayer) return;
+        var rules = RulesFor(slayer);
+        var master = slayer.Master!;
+
+        var title = new Label { Text = "Slayer tasks for these monsters:", AutowrapMode = TextServer.AutowrapMode.WordSmart };
+        title.AddThemeFontSizeOverride("font_size", 13);
+        title.AddThemeColorOverride("font_color", Muted);
+        _slayerBox.AddChild(title);
+
+        var grid = new GridContainer { Columns = 3, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+        grid.AddThemeConstantOverride("h_separation", 12);
+        var scroll = new ScrollContainer
+        {
+            CustomMinimumSize = new Vector2(0, 150),
+            HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled,
+            SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+        };
+        var box = new PanelContainer();
+        if (GameStyle.Inner() is { } inner) box.AddThemeStyleboxOverride("panel", inner);
+        scroll.AddChild(grid);
+        box.AddChild(scroll);
+        _slayerBox.AddChild(box);
+
+        foreach (var enemy in CombatAdapter.MasterEnemies(master))
+        {
+            if (enemy.DisplayRequirements is { AreMet: false }) continue; // the game hides these too
+            var nameRow = new HBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            nameRow.AddChild(new TextureRect { Texture = ((GamesByMalcs.Melvor2.Data.IDescribedObject)enemy).Icon, CustomMinimumSize = new Vector2(22, 22),
+                ExpandMode = TextureRect.ExpandModeEnum.IgnoreSize, StretchMode = TextureRect.StretchModeEnum.KeepAspectCentered });
+            bool blocked = master.IsEnemyBlocked(enemy);
+            var name = new Label { Text = enemy.DisplayName.Text + (blocked ? "  (blocked)" : ""), ClipText = true, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            if (blocked) name.AddThemeColorOverride("font_color", Muted);
+            nameRow.AddChild(name);
+            grid.AddChild(nameRow);
+
+            string id = enemy.Id;
+            var skip = new CheckBox { Text = "Don't fight", ButtonPressed = rules.Skip.Contains(id), FocusMode = Control.FocusModeEnum.None };
+            var extend = new CheckBox { Text = "Extend", ButtonPressed = rules.Extend.Contains(id), FocusMode = Control.FocusModeEnum.None, Disabled = skip.ButtonPressed };
+            skip.Toggled += on =>
+            {
+                rules.Skip.Remove(id);
+                if (on) { rules.Skip.Add(id); rules.Extend.Remove(id); extend.SetPressedNoSignal(false); }
+                extend.Disabled = on;
+                SaveSettings();
+            };
+            extend.Toggled += on =>
+            {
+                rules.Extend.Remove(id);
+                if (on) rules.Extend.Add(id);
+                SaveSettings();
+            };
+            grid.AddChild(skip);
+            grid.AddChild(extend);
+        }
+
+        var cost = new Label
+        {
+            Text = $"Rerolls cost {Money(master.Stats.RerollCost.Value)}, extending costs {Money(master.Stats.ExtensionCost.Value)}. "
+                 + "Without enough, the entry is skipped (reroll) or the task runs at normal length (extend).",
+            AutowrapMode = TextServer.AutowrapMode.WordSmart,
+        };
+        cost.AddThemeFontSizeOverride("font_size", 12);
+        cost.AddThemeColorOverride("font_color", new Color(Muted, 0.8f));
+        _slayerBox.AddChild(cost);
+    }
+
+    private static string Money(GamesByMalcs.Melvor2.Data.Currencies.CurrencyQuantity q)
+        => $"{q.Quantity:N0} {q.Currency.DisplayName.Text}";
 
     /// <summary>
     /// The game's quantity boxes only take a typed number on Enter or when editing ends, and the Add
@@ -795,21 +879,8 @@ public sealed class QueueUi
         _deleteSaved.Text = "Delete";
     }
 
-    public bool PanelOpen => _panel.Visible;
-    public Rect2 ToggleRect => _toggle.GetGlobalRect();
+    public bool Minimized => _settings.Minimized;
     public Rect2 PanelRect => _panel.GetGlobalRect();
-
-    public void SetPanelOpen(bool open, bool persist = true)
-    {
-        if (!open) { _skill.Close(revert: true); _target.Close(revert: true); }
-        _panel.Visible = open;
-        if (persist)
-        {
-            _settings.PanelOpen = open;
-            SaveSettings();
-        }
-        if (open) { _seenRevision = -1; _rowsSignature = "\u0001"; }
-    }
 
     private void Flash(string message)
     {
@@ -828,7 +899,8 @@ public sealed class QueueUi
         if (Layer.Visible != inGame)
         {
             Layer.Visible = inGame;
-            if (!inGame)
+            if (inGame) SetMinimized(true); // a save was loaded: start minimized
+            else
             {
                 _skill.Close(revert: true);
                 _target.Close(revert: true);
@@ -845,10 +917,8 @@ public sealed class QueueUi
         if (!_positioned && screen.X > 0)
         {
             _positioned = true;
-            _toggle.Position = _settings.ToggleX >= 0 ? new Vector2(_settings.ToggleX, _settings.ToggleY) : new Vector2(12, screen.Y - 56);
             _panel.Position = _settings.PanelX >= 0 ? new Vector2(_settings.PanelX, _settings.PanelY) : new Vector2(screen.X - 520, 80);
         }
-        ClampInto(_toggle, screen);
         ClampInto(_panel, screen);
 
         if (!ReferenceEquals(_manager.BoundGame, _pickerGame)) RefreshSkills();
@@ -895,7 +965,7 @@ public sealed class QueueUi
                 Eta? eta = estimates[i] is { } est ? Steady(e, est.eta, isCurrent) : null;
                 var tasks = estimates[i]?.tasks;
                 string? tasksText = tasks is { Count: > 0 } ? TasksBbcode(tasks) : null;
-                rows.Add(new RowView(e.Label, e.ConditionText(isCurrent), e.LastError, e.IsResolved, isCurrent, e.Icon, eta, tasksText, estimates[i]?.shortage));
+                rows.Add(new RowView(e.Label, e.ConditionText(isCurrent) + e.RulesText(), e.LastError, e.IsResolved, isCurrent, e.Icon, eta, tasksText, estimates[i]?.shortage));
             }
             if (_etaShown.Count > count)
             {
@@ -904,7 +974,6 @@ public sealed class QueueUi
             }
         }
 
-        _toggle.Text = running && current >= 0 ? $"Queue {current + 1}/{count}" : count > 0 ? $"Queue ({count})" : "Queue";
         _status.Text = _flashMessage ?? status;
         _status.AddThemeColorOverride("font_color", _flashMessage != null ? Accent : running ? new Color(0.55f, 0.85f, 0.55f) : Muted);
         _startPause.Text = running ? "Pause" : "Start";
@@ -1159,28 +1228,23 @@ public sealed class QueueUi
 
     // ------------------------------------------------------------------ dragging
 
-    private bool _suppressTogglePress;
-
-    private void MakeDraggable(Control handle, Control moved, bool isToggle)
+    private void MakeDraggable(Control handle, Control moved)
     {
         bool dragging = false;
-        float distance = 0;
         handle.GuiInput += ev =>
         {
             switch (ev)
             {
                 case InputEventMouseButton { ButtonIndex: MouseButton.Left } mb:
-                    if (mb.Pressed) { dragging = true; distance = 0; }
+                    if (mb.Pressed) dragging = true;
                     else if (dragging)
                     {
                         dragging = false;
-                        if (isToggle) _suppressTogglePress = distance > 6;
                         SavePositions();
                     }
                     break;
                 case InputEventMouseMotion mm when dragging:
-                    distance += mm.Relative.Length();
-                    if (!isToggle || distance > 6) moved.Position += mm.Relative;
+                    moved.Position += mm.Relative;
                     break;
             }
         };
@@ -1199,8 +1263,6 @@ public sealed class QueueUi
 
     private void SavePositions()
     {
-        _settings.ToggleX = _toggle.Position.X;
-        _settings.ToggleY = _toggle.Position.Y;
         _settings.PanelX = _panel.Position.X;
         _settings.PanelY = _panel.Position.Y;
         SaveSettings();
