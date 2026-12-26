@@ -4,8 +4,11 @@
 #
 #   pwsh -File build.ps1
 #   pwsh -File build.ps1 -OutDir <folder>   # build elsewhere (e.g. while the game has the DLLs locked)
+#   pwsh -File build.ps1 -NoLaunch          # install without starting the game
+#
+# After installing into "<game>\Mods" it starts the game through Steam (not with -OutDir).
 
-param([string]$OutDir)
+param([string]$OutDir, [switch]$NoLaunch)
 
 $ErrorActionPreference = 'Stop'
 $GameRoot = Split-Path $PSScriptRoot -Parent
@@ -64,3 +67,9 @@ $loaderOut = Join-Path $ModsDir 'ModLoader.dll'
 Invoke-Compile 'MelvorModLoader' (Join-Path $PSScriptRoot 'ModLoader') $loaderOut $refs
 
 Invoke-Compile 'ActionQueue' (Join-Path $PSScriptRoot 'ActionQueue') (Join-Path $ModsDir 'ActionQueue\ActionQueue.dll') $refs
+
+if (-not $OutDir -and -not $NoLaunch) {
+    # Through Steam, so the game gets its Steam login (cloud saves, achievements) as usual.
+    Write-Host 'Starting Melvor Idle 2...' -ForegroundColor Green
+    Start-Process 'steam://rungameid/3218350'
+}

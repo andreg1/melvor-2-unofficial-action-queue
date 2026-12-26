@@ -29,17 +29,18 @@ Built against game version **0.11.9-alpha.7**.
    their parent folder, so the location matters.
 3. **Close the game**, open PowerShell 7 in the `ModSource` folder, and run:
    ```powershell
-   pwsh -ExecutionPolicy Bypass -File build.ps1   # compiles Mods\ModLoader.dll and Mods\ActionQueue\ActionQueue.dll
    pwsh -ExecutionPolicy Bypass -File patch.ps1   # adds the mod-loader hook to the game DLL (backs up the original)
+   pwsh -ExecutionPolicy Bypass -File build.ps1   # compiles Mods\ModLoader.dll and Mods\ActionQueue\ActionQueue.dll, then starts the game
    ```
    `-ExecutionPolicy Bypass` stops Windows from blocking scripts that came from a downloaded ZIP.
    On its first run, `patch.ps1` downloads [Mono.Cecil](https://github.com/jbevain/cecil) 0.11.6 from
    nuget.org and checks its SHA-256 before using it.
-4. **Start the game** and load your character. The Action Queue panel appears, minimized.
+4. `build.ps1` starts the game through Steam when it's done (add `-NoLaunch` to skip that). Load
+   your character: the Action Queue panel appears, minimized.
 
 If a script fails with "access denied", run PowerShell as administrator and try again.
 
-**Updating the mod:** run `git pull` (or download the ZIP again), close the game, and run `build.ps1` again.
+**Updating the mod:** run `git pull` (or download the ZIP again), close the game, and run `build.ps1` again. It starts the game when it's done.
 
 **After a game update:** Steam overwrites the game DLL when the game updates (or when you verify
 files). Close the game and run `patch.ps1` again. It detects the new original and backs it up first.
