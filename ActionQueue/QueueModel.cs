@@ -73,6 +73,9 @@ public sealed class SlayerLog
     /// <summary>Currency spent, by currency display name.</summary>
     public Dictionary<string, long> Spent { get; set; } = new();
     public List<SlayerLogLine> Lines { get; set; } = new();
+    /// <summary>The task last logged (enemy id) and its kill progress, to spot new tasks.</summary>
+    public string? TaskId { get; set; }
+    public int TaskProgress { get; set; }
 
     /// <summary>Set by QueueManager: appends one line to the character's slayer log file.</summary>
     [System.Text.Json.Serialization.JsonIgnore] internal static Action<string>? FileSink;

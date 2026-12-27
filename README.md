@@ -158,10 +158,12 @@ Combat:
     afford it, the task runs at its normal length.
   - Your picks are remembered per master and saved with each entry; the row shows e.g.
     "don't fight 3, extend 2".
-  - **Slayer log:** once the rules reroll or extend something, the row adds the counts (e.g.
-    "rerolled 12, extended 3") and hovering it shows the totals, the currency spent and the latest
-    15 events with their times ("Skipped Ghost → Wolf (3 rerolls, 3,600 Slayer Coins)", "Extended
-    Black Dragon (+50 kills, 5,000 Slayer Coins)"). The log is kept with the entry across restarts.
+  - **Slayer log:** hovering a slayer entry shows its log: totals, currency spent and the latest
+    15 events with their times ("New task: Wolf (40 kills)", "Skipped Ghost → Wolf (40 kills), 3
+    rerolls, 3,600 Slayer Coins", "Extended Black Dragon (+50 kills, 5,000 Slayer Coins)"). Once
+    something is rerolled or extended the row also shows the counts (e.g. "rerolled 12, extended 3").
+    The log belongs to the queue entry (all tasks it fights, not one log per monster) and is kept
+    across restarts.
     Every event is also appended to `slayer_<character>.log` in the mod's data folder (next to the
     queue file), for the full history.
 - **If you die**, the queue pauses ("Paused: you died …") instead of starting the next entry.

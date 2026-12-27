@@ -228,18 +228,19 @@ internal sealed class CombatAdapter : IActionAdapter
     /// Slayer rules: reroll while the task is a "don't fight" monster, then extend it if it's an "extend" one
     /// (both cost the master's currency). Returns why the entry can't go on, or null.
     /// </summary>
-    /// <param name="log">The entry's slayer log (created on first use), for what the rules did.</param>
-    internal static string? ApplySlayerRules(CombatTarget t, SlayerRules? rules, Func<SlayerLog>? log = null)
+    /// <param name="log">The entry's slayer log: new tasks, rerolls and extensions are added to it.</param>
+    /// <param name="changed">Called when the log changes (to save it).</param>
+    internal static string? ApplySlayerRules(CombatTarget t, SlayerRules? rules, SlayerLog? log = null, Action? changed = null)
     {
         if (t.Kind != CombatKind.Slayer) return null;
         var master = t.Master!;
         if (master.CurrentTask == null) master.StartInitialTask();
-        if (rules == null || rules.IsEmpty || master.CurrentTask == null) return null;
+        if (master.CurrentTask == null) return null;
         var wallet = Game?.Entities.GetAllObjects().OfType<SlayerEntity>().FirstOrDefault()?.Tasks.Wallet;
         bool CanPay(GamesByMalcs.Melvor2.Data.Currencies.CurrencyQuantity cost)
             => wallet == null || wallet.GetQuantity(cost.Currency) >= cost.Quantity;
 
-        var skip = new HashSet<string>(rules.Skip);
+        var skip = new HashSet<string>(rules?.Skip ?? new List<string>());
         if (skip.Contains(master.CurrentTask.Id))
         {
             // The game gives any monster of the master's areas that isn't blocked or demo-locked.
@@ -262,20 +263,31 @@ internal sealed class CombatAdapter : IActionAdapter
                 master.RerollTask();
                 if (!ReferenceEquals(was, master.CurrentTask) || Have(rerollCurrency) < before) rerolls++;
             }
-            if (rerolls > 0 && log?.Invoke() is { } l)
+            if (rerolls > 0 && log != null)
             {
                 long spent = Math.Max(0, before - Have(rerollCurrency));
-                l.Rerolls += rerolls;
-                string to = master.CurrentTask is { } now ? Name(now) : "no task";
+                log.Rerolls += rerolls;
+                string to = master.CurrentTask is { } now ? $"{Name(now)} ({master.TaskLength:N0} kills)" : "no task";
                 string times = rerolls == 1 ? "" : $"{rerolls:N0} rerolls, ";
-                l.Add($"Skipped {Name(skipped)} \u2192 {to} ({times}{Cost(spent, rerollCurrency)})", rerollCurrency.DisplayName.Text, spent);
+                log.Add($"Skipped {Name(skipped)} \u2192 {to}, {times}{Cost(spent, rerollCurrency)}", rerollCurrency.DisplayName.Text, spent);
+                Seen(); // the reroll line names the new task: no separate "New task" line
             }
             if (refused != null) return refused;
             // Still unlucky after MaxRerolls: carry on next tick (running) rather than give up after paying.
             if (master.CurrentTask is { } still && skip.Contains(still.Id)) return null;
         }
 
-        if (master.CurrentTask is { } current && !master.IsTaskExtended && rules.Extend.Contains(current.Id)
+        // A task the game gave (after a finished one, or the first one the entry sees).
+        if (log != null && master.CurrentTask is { } got && (got.Id != log.TaskId || master.TaskProgress < log.TaskProgress))
+        {
+            log.Add(master.TaskProgress > 0
+                ? $"Task: {Name(got)} ({master.TaskProgress:N0} / {master.TaskLength:N0} kills)"
+                : $"New task: {Name(got)} ({master.TaskLength:N0} kills)", null, 0);
+            Seen();
+        }
+        if (log != null) log.TaskProgress = master.TaskProgress;
+
+        if (rules != null && master.CurrentTask is { } current && !master.IsTaskExtended && rules.Extend.Contains(current.Id)
             && CanPay(master.Stats.ExtensionCost.Value))
         {
             // can't afford it: fight the normal length
@@ -283,17 +295,24 @@ internal sealed class CombatAdapter : IActionAdapter
             long before = Have(currency);
             int length = master.TaskLength;
             master.ExtendTask();
-            if (master.IsTaskExtended && log?.Invoke() is { } l)
+            if (master.IsTaskExtended && log != null)
             {
                 long spent = Math.Max(0, before - Have(currency));
-                l.Extensions++;
+                log.Extensions++;
                 int more = master.TaskLength - length;
-                l.Add($"Extended {Name(current)} ({(more > 0 ? $"+{more:N0} kills, " : "")}{Cost(spent, currency)})", currency.DisplayName.Text, spent);
+                log.Add($"Extended {Name(current)} ({(more > 0 ? $"+{more:N0} kills, " : "")}{Cost(spent, currency)})", currency.DisplayName.Text, spent);
+                changed?.Invoke();
             }
         }
         return null;
 
         long Have(GamesByMalcs.Melvor2.Data.Currencies.Currency c) => wallet?.GetQuantity(c) ?? 0;
+        void Seen()
+        {
+            log!.TaskId = master.CurrentTask?.Id;
+            log.TaskProgress = master.TaskProgress;
+            changed?.Invoke();
+        }
     }
 
     private static string Name(Enemy? e) => e == null ? "?" : ((IDescribedObject)e).DisplayName.Text;

@@ -977,7 +977,7 @@ public sealed class QueueUi
                 Eta? eta = estimates[i] is { } est ? Steady(e, est.eta, isCurrent) : null;
                 var tasks = estimates[i]?.tasks;
                 string? tasksText = tasks is { Count: > 0 } ? TasksBbcode(tasks) : null;
-                rows.Add(new RowView(e.Label, e.ConditionText(isCurrent) + e.RulesText(), e.LastError, e.IsResolved, isCurrent, e.Icon, eta, tasksText, estimates[i]?.shortage, SlayerLogBbcode(e.SlayerLog)));
+                rows.Add(new RowView(e.Label, e.ConditionText(isCurrent) + e.RulesText(), e.LastError, e.IsResolved, isCurrent, e.Icon, eta, tasksText, estimates[i]?.shortage, e.Target is CombatTarget { Kind: CombatKind.Slayer } ? SlayerLogBbcode(e.SlayerLog) : null));
             }
             if (_etaShown.Count > count)
             {
@@ -1094,12 +1094,13 @@ public sealed class QueueUi
     /// <summary>A slayer entry's log for the hover box: totals, then the latest events (newest first).</summary>
     private static string? SlayerLogBbcode(SlayerLog? log)
     {
-        if (log == null || log.Lines.Count == 0) return null;
+        if (log == null || log.Lines.Count == 0)
+            return $"[color={TipDim}]Nothing rerolled or extended yet. New tasks, rerolls and extensions show here once this entry runs.[/color]";
         var sb = new System.Text.StringBuilder();
         var totals = new List<string>();
         if (log.Rerolls > 0) totals.Add($"Rerolled {log.Rerolls:N0} {(log.Rerolls == 1 ? "time" : "times")}");
         if (log.Extensions > 0) totals.Add($"Extended {log.Extensions:N0} {(log.Extensions == 1 ? "task" : "tasks")}");
-        sb.Append(string.Join("  ·  ", totals));
+        sb.Append(totals.Count > 0 ? string.Join("  ·  ", totals) : $"[color={TipDim}]Nothing rerolled or extended yet.[/color]");
         if (log.Spent.Count > 0)
             sb.Append($"\n[color={TipDim}]Spent {string.Join(", ", log.Spent.Select(kv => $"{kv.Value:N0} {kv.Key}"))}[/color]");
         sb.Append("\n\n[table=2]");

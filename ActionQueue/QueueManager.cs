@@ -576,7 +576,7 @@ public sealed class QueueManager
                 {
                     // Slayer: a new task may need a reroll or an extension before Maintain goes to fight it.
                     if (current.Target is CombatTarget { Kind: CombatKind.Slayer } slayer && current.IsRunning
-                        && CombatAdapter.ApplySlayerRules(slayer, current.Slayer, () => { _saveRequested = true; return current.SlayerLog ??= new SlayerLog(); }) is { } refused)
+                        && CombatAdapter.ApplySlayerRules(slayer, current.Slayer, current.SlayerLog ??= new SlayerLog(), () => _saveRequested = true) is { } refused)
                     {
                         current.LastError = refused;
                         current.Component.TryStop(force: true); // the queue moves on
@@ -678,7 +678,7 @@ public sealed class QueueManager
         {
             // Slayer: get a task the rules allow (rerolling "don't fight" monsters) before going to fight it.
             if (entry.Target is CombatTarget { Kind: CombatKind.Slayer } slayer
-                && CombatAdapter.ApplySlayerRules(slayer, entry.Slayer, () => { _saveRequested = true; return entry.SlayerLog ??= new SlayerLog(); }) is { } refused)
+                && CombatAdapter.ApplySlayerRules(slayer, entry.Slayer, entry.SlayerLog ??= new SlayerLog(), () => _saveRequested = true) is { } refused)
             {
                 entry.EndRun();
                 entry.LastError = refused;
