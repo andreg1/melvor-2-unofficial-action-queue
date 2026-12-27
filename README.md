@@ -84,9 +84,12 @@ The queue uses the game's own goal and condition objects to decide when an entry
 The panel shows live progress for the running entry, such as `(1,234/50,000)`.
 
 Entry controls:
-- **Click a row** to choose where the queue goes: when stopped or paused, Start begins at the
-  highlighted row; while running, the clicked row runs next (marked "next") and the current entry
-  isn't interrupted. Click the running entry to go back to normal order.
+- **Click a row** to edit it: its skill, target, stop condition (with its values) and slayer rules
+  load into the picker above, the row is marked "edit", and the add buttons become **Save changes**
+  and **Cancel**. Saving replaces the entry in the same place. If the skill and target stay the same,
+  progress is kept (when the stop type is unchanged) and a running entry keeps running with the new
+  stop. If you pick another target for the running entry, it stops and the edited entry starts in
+  its place.
 - `^` and `v` reorder entries.
 - `x` removes an entry.
 

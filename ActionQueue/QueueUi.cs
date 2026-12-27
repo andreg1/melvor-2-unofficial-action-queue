@@ -34,7 +34,7 @@ public sealed class QueueUi
     /// <summary>One line of the "Stop Condition" dropdown.</summary>
     private sealed record StopEntry(string Key, string Label, StopKind Kind, GamesByMalcs.Melvor2.Components.ActionUntilX.IStopOption? Option);
 
-    private readonly record struct RowView(string Label, string Condition, string? Error, bool Resolved, bool Current, Texture2D? Icon, Eta? Eta, string? Tasks, string? Shortage, string? SlayerLog = null);
+    private readonly record struct RowView(string Label, string Condition, string? Error, bool Resolved, bool Current, Texture2D? Icon, Eta? Eta, string? Tasks, string? Shortage, string? SlayerLog = null, bool Editing = false);
 
     private static readonly Color Accent = new(0.95f, 0.75f, 0.30f);
     private const int PanelWidth = 580;
@@ -57,6 +57,11 @@ public sealed class QueueUi
     private (object? component, object? target) _stopFor;
     private readonly Button _add;
     private readonly Button _addStart;
+    // Edit mode: clicking a queue row loads it into the picker; Save changes replaces it in place.
+    private QueueEntry? _editing;
+    private readonly HBoxContainer _addRow, _editRow;
+    private object? _preferTarget;
+    private (string key, double amount, string? itemId)? _preferStop;
     private readonly Label _selectedName;
     private readonly HBoxContainer _updateRow;
     private readonly Button _updateLink;
@@ -286,7 +291,7 @@ public sealed class QueueUi
         root.AddChild(_selectedName);
         _fullOnly.Add(_selectedName);
 
-        var addRow = new HBoxContainer();
+        var addRow = _addRow = new HBoxContainer();
         addRow.AddThemeConstantOverride("separation", 6);
         // "Add to start" puts the entry where the queue goes next (after the running entry, or first
         // when stopped); the green button adds to the end.
@@ -298,7 +303,17 @@ public sealed class QueueUi
         _add.Pressed += () => AddPressed(atStart: false);
         addRow.AddChild(_add);
         root.AddChild(addRow);
-        _fullOnly.Add(addRow);
+
+        // Edit mode replaces the add buttons.
+        _editRow = new HBoxContainer { Visible = false };
+        _editRow.AddThemeConstantOverride("separation", 6);
+        var saveEdit = GameStyle.Variation(new Button { Text = "Save changes", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, FocusMode = Control.FocusModeEnum.None }, GameStyle.GreenButton);
+        saveEdit.Pressed += SaveEditPressed;
+        _editRow.AddChild(saveEdit);
+        var cancelEdit = GameStyle.Variation(new Button { Text = "Cancel", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, FocusMode = Control.FocusModeEnum.None }, GameStyle.CancelButton);
+        cancelEdit.Pressed += () => EndEdit();
+        _editRow.AddChild(cancelEdit);
+        root.AddChild(_editRow);
 
         // list
         var scroll = new ScrollContainer { CustomMinimumSize = new Vector2(0, 360), HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled };
@@ -396,6 +411,8 @@ public sealed class QueueUi
         bool min = _settings.Minimized;
         if (min) { _skill.Close(revert: true); _target.Close(revert: true); }
         foreach (var c in _fullOnly) c.Visible = !min;
+        _addRow.Visible = !min && _editing == null;
+        _editRow.Visible = !min && _editing != null;
         _savedBox.Visible = !min && _savedToggle.ButtonPressed;
         _minimize.Text = min ? "+" : "–";
         _panel.CustomMinimumSize = new Vector2(min ? 360 : PanelWidth, 0);
@@ -472,7 +489,8 @@ public sealed class QueueUi
         }
 
         // Default: what the skill is doing or has selected in its own UI, else the first unlocked entry.
-        object? preferred = keep
+        object? preferred = _preferTarget
+            ?? keep
             ?? adapter.GetActiveTarget(comp)
             ?? comp.GetType().GetProperty("SelectedRecipe")?.GetValue(comp);
         int sel = preferred != null ? _targets.IndexOf(preferred) : -1;
@@ -492,6 +510,7 @@ public sealed class QueueUi
         // The search box keeps the search text, so the Add button names what will be added.
         string? name = _target.Selected >= 0 && _target.Selected < _targetNames.Count ? _targetNames[_target.Selected] : null;
         _selectedName.Text = name != null ? $"Selected: {name}" : "Selected: nothing yet";
+        if (_editing != null) _selectedName.Text = $"Editing: {_editing.Label}  →  {name ?? "nothing"}";
         if (!force && ReferenceEquals(_stopFor.component, comp) && ReferenceEquals(_stopFor.target, target)) return;
         _stopFor = (comp, target);
         BuildSlayerRules(target as CombatTarget);
@@ -499,7 +518,7 @@ public sealed class QueueUi
         // Remember what the user had so it carries over to the new recipe.
         var previous = SelectedStop;
         (double amount, string? itemId)? previousValues = previous?.Option != null ? StopOptions.Extract(previous.Option) : null;
-        string wantedKey = previous?.Key ?? _settings.StopType;
+        string wantedKey = _preferStop?.key ?? previous?.Key ?? _settings.StopType;
 
         _stopEntries.Clear();
         _stop.Clear();
@@ -535,7 +554,14 @@ public sealed class QueueUi
 
         int idx = _stopEntries.FindIndex(e => e.Key == wantedKey);
         _stop.Selected = Math.Max(0, idx);
-        if (SelectedStop?.Option is { } option && previousValues is { } v && previous!.Key == SelectedStop.Key)
+        if (_preferStop is { } pref && SelectedStop is { } chosen && chosen.Key == pref.key)
+        {
+            // Editing an entry: its own values.
+            if (chosen.Option is { } o) { if (!StopOptions.Apply(o, pref.amount, pref.itemId)) StopOptions.Apply(o, pref.amount, null); }
+            else if (chosen.Kind == StopKind.Actions) _settings.Actions = pref.amount;
+            else if (chosen.Kind == StopKind.Minutes) _settings.Minutes = pref.amount;
+        }
+        else if (SelectedStop?.Option is { } option && previousValues is { } v && previous!.Key == SelectedStop.Key)
         {
             if (!StopOptions.Apply(option, v.amount, v.itemId)) StopOptions.Apply(option, v.amount, null);
         }
@@ -653,15 +679,86 @@ public sealed class QueueUi
         return new StopChoice(StopKind.GameOption, amount, stop.Key, itemId, StopOptions.Describe(option));
     }
 
-    private void AddPressed(bool atStart)
+    /// <summary>What the picker describes now (skill, target, stop with slayer rules), or null after flashing why not.</summary>
+    private (GamesByMalcs.Melvor2.Components.Actions.ActionComponent comp, object target, StopChoice choice)? PickedEntry()
     {
-        if (SelectedComponent is not { } comp || SelectedTarget is not { } target) { Flash("Pick a skill and a target first."); return; }
+        if (SelectedComponent is not { } comp || SelectedTarget is not { } target) { Flash("Pick a skill and a target first."); return null; }
         CommitTypedValues(_stopForm);
         SyncOptionAmount();
         var choice = CurrentStopChoice(out var problem);
-        if (choice == null) { Flash(problem ?? "Invalid stop condition."); return; }
+        if (choice == null) { Flash(problem ?? "Invalid stop condition."); return null; }
         if (target is CombatTarget { Kind: CombatKind.Slayer } slayer && RulesFor(slayer) is { IsEmpty: false } rules)
             choice = choice with { Slayer = rules };
+        return (comp, target, choice);
+    }
+
+    /// <summary>Loads a queue entry into the picker for editing (row click).</summary>
+    private void BeginEdit(int index)
+    {
+        QueueEntry? entry;
+        lock (_manager.Sync) entry = index >= 0 && index < _manager.Entries.Count ? _manager.Entries[index] : null;
+        if (entry == null) return;
+        if (!entry.IsResolved) { Flash("This entry's skill or target isn't available in this save, so it can't be edited."); return; }
+        int skill = _skills.FindIndex(c => ReferenceEquals(c, entry.Component));
+        if (skill < 0) { Flash("This entry's skill isn't in the picker."); return; }
+        _editing = entry;
+        _skill.Close(revert: true);
+        _target.Close(revert: true);
+        _target.ClearQuery();
+        _preferTarget = entry.Target;
+        _preferStop = (entry.Kind switch
+        {
+            StopKind.UntilStopped => "None",
+            StopKind.Actions => "Actions",
+            StopKind.Minutes => "Minutes",
+            StopKind.MasteryTask => "MasteryTask",
+            StopKind.MasteryTasks => "MasteryTasks",
+            _ => entry.OptionType ?? "None",
+        }, entry.Amount, entry.ItemId);
+        // The checklist shows the entry's own slayer rules (they become the remembered picks for that master).
+        if (entry.Target is CombatTarget { Kind: CombatKind.Slayer } slayer)
+            _settings.SlayerRules[slayer.Master!.Data.Id] = entry.Slayer?.Copy() ?? new SlayerRules();
+        try
+        {
+            _skill.Selected = skill;
+            RefreshTargets(selectDefault: false);
+            RefreshStopOptions(force: true);
+        }
+        finally { _preferTarget = null; _preferStop = null; }
+        ApplyEditMode();
+        Flash(ReferenceEquals(SelectedTarget, entry.Target)
+            ? $"Editing {index + 1}. {entry.Label}: change it above, then press Save changes."
+            : $"Editing {index + 1}. {entry.Label}: its target isn't in the list right now, so pick one above.");
+    }
+
+    private void EndEdit(string? message = null)
+    {
+        _editing = null;
+        ApplyEditMode();
+        try { RefreshStopOptions(force: true); } catch (Exception) { /* back to the "Selected: …" line; best effort */ }
+        if (message != null) Flash(message);
+    }
+
+    private void ApplyEditMode()
+    {
+        bool min = _settings.Minimized;
+        _addRow.Visible = !min && _editing == null;
+        _editRow.Visible = !min && _editing != null;
+        _seenRevision = -1; // redraw the rows (edit marker)
+    }
+
+    private void SaveEditPressed()
+    {
+        if (_editing is not { } entry) return;
+        if (PickedEntry() is not { } picked) return;
+        string result = _manager.ReplaceEntry(entry, picked.comp, picked.target, picked.choice);
+        EndEdit(result);
+    }
+
+    private void AddPressed(bool atStart)
+    {
+        if (PickedEntry() is not { } picked) return;
+        var (comp, target, choice) = picked;
         string added = _manager.AddTarget(comp, target, choice, atStart);
         if (SelectedStop?.Option is { IsConfigurationValid: false })
             added += ". Already met right now: it runs only if earlier entries change that, otherwise it's skipped.";
@@ -943,7 +1040,7 @@ public sealed class QueueUi
 
         // Snapshot under the lock (the queue may be advancing on the offline-progress thread).
         List<RowView> rows;
-        bool running, loop, bound;
+        bool running, loop, bound, editGone;
         string status;
         int current, count, next, startAt;
         lock (_manager.Sync)
@@ -954,6 +1051,7 @@ public sealed class QueueUi
             status = _manager.Status;
             current = _manager.CurrentIndex;
             count = _manager.Entries.Count;
+            editGone = _editing != null && (!bound || !_manager.Entries.Contains(_editing));
             next = _manager.NextIndex;
             startAt = _manager.StartAt;
             rows = new List<RowView>(count);
@@ -977,7 +1075,7 @@ public sealed class QueueUi
                 Eta? eta = estimates[i] is { } est ? Steady(e, est.eta, isCurrent) : null;
                 var tasks = estimates[i]?.tasks;
                 string? tasksText = tasks is { Count: > 0 } ? TasksBbcode(tasks) : null;
-                rows.Add(new RowView(e.Label, e.ConditionText(isCurrent) + e.RulesText(), e.LastError, e.IsResolved, isCurrent, e.Icon, eta, tasksText, estimates[i]?.shortage, e.Target is CombatTarget { Kind: CombatKind.Slayer } ? SlayerLogBbcode(e.SlayerLog) : null));
+                rows.Add(new RowView(e.Label, e.ConditionText(isCurrent) + e.RulesText(), e.LastError, e.IsResolved, isCurrent, e.Icon, eta, tasksText, estimates[i]?.shortage, e.Target is CombatTarget { Kind: CombatKind.Slayer } ? SlayerLogBbcode(e.SlayerLog) : null, ReferenceEquals(e, _editing)));
             }
             if (_etaShown.Count > count)
             {
@@ -993,6 +1091,7 @@ public sealed class QueueUi
         _skip.Disabled = !running;
         _clear.Disabled = count == 0;
         _add.Disabled = !bound;
+        if (editGone) EndEdit("The entry being edited left the queue: edit cancelled.");
         _addStart.Disabled = !bound;
         _loop.SetPressedNoSignal(loop);
         bool showMini = _settings.Minimized && running && current >= 0 && current < rows.Count;
@@ -1031,8 +1130,8 @@ public sealed class QueueUi
             bool highlight = r.Current || (!running && count > 0 && i == next);
             bool chosenNext = running && i == startAt && !r.Current;
             cond.AddThemeColorOverride("font_color", highlight ? Accent : r.Error != null || !r.Resolved ? ErrorColor : Muted);
-            marker.Text = r.Current ? ">" : chosenNext ? "next" : $"{i + 1}.";
-            marker.AddThemeColorOverride("font_color", highlight || chosenNext ? Accent : Muted);
+            marker.Text = r.Editing ? "edit" : r.Current ? ">" : chosenNext ? "next" : $"{i + 1}.";
+            marker.AddThemeColorOverride("font_color", r.Editing || highlight || chosenNext ? Accent : Muted);
             if (highlight != _rowCurrent[i] || !_rowStyled[i])
             {
                 _rowStyled[i] = true;
@@ -1204,12 +1303,12 @@ public sealed class QueueUi
             var r = rows[i];
 
             var bg = new PanelContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, MouseDefaultCursorShape = Control.CursorShape.PointingHand };
-            // Click a row: Start begins there (or, while running, it goes next).
+            // Click a row: edit it in the picker above (Save changes replaces it in place).
             bg.GuiInput += ev =>
             {
                 if (ev is InputEventMouseButton { Pressed: true, ButtonIndex: MouseButton.Left })
                 {
-                    Flash(_manager.SetStartAt(index));
+                    BeginEdit(index);
                     bg.AcceptEvent();
                 }
             };

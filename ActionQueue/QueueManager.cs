@@ -227,6 +227,56 @@ public sealed class QueueManager
         }
     }
 
+    /// <summary>
+    /// Replaces a queue entry with a new skill/target/stop (the panel's edit mode), in the same place.
+    /// Same target: keeps the slayer log, and progress too when the stop type is unchanged; a running
+    /// entry keeps running with the new stop. Another target: a running entry is stopped and the queue
+    /// starts the new one in its place.
+    /// </summary>
+    public string ReplaceEntry(QueueEntry old, ActionComponent component, object target, StopChoice stop)
+    {
+        lock (Sync)
+        {
+            if (_game == null) return "No save loaded.";
+            int index = _entries.IndexOf(old);
+            if (index < 0) return "That entry is no longer in the queue.";
+            var adapter = Adapters.For(component);
+            if (adapter == null) return $"{component.Entity.DisplayName.Text} isn't supported by the queue yet.";
+            var entry = CreateEntry(component, adapter, target, stop);
+            bool sameTarget = entry.EntityId == old.EntityId && entry.ComponentId == old.ComponentId && entry.TargetKey == old.TargetKey;
+            bool sameStop = sameTarget && entry.Kind == old.Kind && entry.OptionType == old.OptionType && entry.ItemId == old.ItemId;
+            if (sameTarget) entry.SlayerLog = old.SlayerLog;
+            if (sameStop) entry.Carried = old.SnapshotProgress() ?? old.Carried; // e.g. 616 of 4,800 made so far
+
+            bool isCurrent = index == CurrentIndex;
+            bool wasRunning = Running && isCurrent && old.IsRunning;
+            old.EndRun();
+            _entries[index] = entry;
+            if (isCurrent && Running)
+            {
+                if (sameTarget && wasRunning)
+                {
+                    // Same action: it carries on, now counted against the new stop.
+                    if (entry.BeginRun() is { } error)
+                    {
+                        entry.LastError = error;
+                        entry.Component!.TryStop(force: true); // the next tick moves on
+                    }
+                    else entry.Carried = null;
+                }
+                else
+                {
+                    if (wasRunning) old.Component!.TryStop(force: true);
+                    // No current entry; the next tick begins with the edited entry, in its place.
+                    CurrentIndex = -1;
+                    _startAt = index;
+                }
+            }
+            Changed();
+            return $"Updated {index + 1}. {entry.Label}";
+        }
+    }
+
     private QueueEntry CreateEntry(ActionComponent component, IActionAdapter adapter, object target, StopChoice stop)
     {
         var entry = new QueueEntry
