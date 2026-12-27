@@ -228,7 +228,8 @@ internal sealed class CombatAdapter : IActionAdapter
     /// Slayer rules: reroll while the task is a "don't fight" monster, then extend it if it's an "extend" one
     /// (both cost the master's currency). Returns why the entry can't go on, or null.
     /// </summary>
-    internal static string? ApplySlayerRules(CombatTarget t, SlayerRules? rules)
+    /// <param name="log">The entry's slayer log (created on first use), for what the rules did.</param>
+    internal static string? ApplySlayerRules(CombatTarget t, SlayerRules? rules, Func<SlayerLog>? log = null)
     {
         if (t.Kind != CombatKind.Slayer) return null;
         var master = t.Master!;
@@ -248,21 +249,56 @@ internal sealed class CombatAdapter : IActionAdapter
             // Otherwise LastTask stays the enemy being fought (the finished task), which Maintain moves on from.
             var areas = Game?.Entities.GetAllObjects().OfType<CombatEntity>().FirstOrDefault()?.Areas;
             if (areas == null || ReferenceEquals(areas.SelectedEnemy, master.CurrentTask)) t.LastTask = master.CurrentTask;
+            var skipped = master.CurrentTask;
+            var rerollCurrency = master.Stats.RerollCost.Value.Currency;
+            long before = Have(rerollCurrency);
+            int rerolls = 0;
+            string? refused = null;
             for (int i = 0; i < MaxRerolls && master.CurrentTask is { } task && skip.Contains(task.Id); i++)
             {
                 var cost = master.Stats.RerollCost.Value;
-                if (!CanPay(cost)) return $"not enough {cost.Currency.DisplayName.Text} to reroll the slayer task";
+                if (!CanPay(cost)) { refused = $"not enough {cost.Currency.DisplayName.Text} to reroll the slayer task"; break; }
+                var was = master.CurrentTask;
                 master.RerollTask();
+                if (!ReferenceEquals(was, master.CurrentTask) || Have(rerollCurrency) < before) rerolls++;
             }
+            if (rerolls > 0 && log?.Invoke() is { } l)
+            {
+                long spent = Math.Max(0, before - Have(rerollCurrency));
+                l.Rerolls += rerolls;
+                string to = master.CurrentTask is { } now ? Name(now) : "no task";
+                string times = rerolls == 1 ? "" : $"{rerolls:N0} rerolls, ";
+                l.Add($"Skipped {Name(skipped)} \u2192 {to} ({times}{Cost(spent, rerollCurrency)})", rerollCurrency.DisplayName.Text, spent);
+            }
+            if (refused != null) return refused;
             // Still unlucky after MaxRerolls: carry on next tick (running) rather than give up after paying.
             if (master.CurrentTask is { } still && skip.Contains(still.Id)) return null;
         }
 
         if (master.CurrentTask is { } current && !master.IsTaskExtended && rules.Extend.Contains(current.Id)
             && CanPay(master.Stats.ExtensionCost.Value))
-            master.ExtendTask(); // can't afford it: fight the normal length
+        {
+            // can't afford it: fight the normal length
+            var currency = master.Stats.ExtensionCost.Value.Currency;
+            long before = Have(currency);
+            int length = master.TaskLength;
+            master.ExtendTask();
+            if (master.IsTaskExtended && log?.Invoke() is { } l)
+            {
+                long spent = Math.Max(0, before - Have(currency));
+                l.Extensions++;
+                int more = master.TaskLength - length;
+                l.Add($"Extended {Name(current)} ({(more > 0 ? $"+{more:N0} kills, " : "")}{Cost(spent, currency)})", currency.DisplayName.Text, spent);
+            }
+        }
         return null;
+
+        long Have(GamesByMalcs.Melvor2.Data.Currencies.Currency c) => wallet?.GetQuantity(c) ?? 0;
     }
+
+    private static string Name(Enemy? e) => e == null ? "?" : ((IDescribedObject)e).DisplayName.Text;
+    private static string Cost(long spent, GamesByMalcs.Melvor2.Data.Currencies.Currency c)
+        => spent > 0 ? $"{spent:N0} {c.DisplayName.Text}" : "free";
 
     /// <summary>Rerolls tried per call (each costs the master's currency); more follow on the next tick.</summary>
     private const int MaxRerolls = 50;

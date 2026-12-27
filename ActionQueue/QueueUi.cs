@@ -34,7 +34,7 @@ public sealed class QueueUi
     /// <summary>One line of the "Stop Condition" dropdown.</summary>
     private sealed record StopEntry(string Key, string Label, StopKind Kind, GamesByMalcs.Melvor2.Components.ActionUntilX.IStopOption? Option);
 
-    private readonly record struct RowView(string Label, string Condition, string? Error, bool Resolved, bool Current, Texture2D? Icon, Eta? Eta, string? Tasks, string? Shortage);
+    private readonly record struct RowView(string Label, string Condition, string? Error, bool Resolved, bool Current, Texture2D? Icon, Eta? Eta, string? Tasks, string? Shortage, string? SlayerLog = null);
 
     private static readonly Color Accent = new(0.95f, 0.75f, 0.30f);
     private const int PanelWidth = 580;
@@ -977,7 +977,7 @@ public sealed class QueueUi
                 Eta? eta = estimates[i] is { } est ? Steady(e, est.eta, isCurrent) : null;
                 var tasks = estimates[i]?.tasks;
                 string? tasksText = tasks is { Count: > 0 } ? TasksBbcode(tasks) : null;
-                rows.Add(new RowView(e.Label, e.ConditionText(isCurrent) + e.RulesText(), e.LastError, e.IsResolved, isCurrent, e.Icon, eta, tasksText, estimates[i]?.shortage));
+                rows.Add(new RowView(e.Label, e.ConditionText(isCurrent) + e.RulesText(), e.LastError, e.IsResolved, isCurrent, e.Icon, eta, tasksText, estimates[i]?.shortage, SlayerLogBbcode(e.SlayerLog)));
             }
             if (_etaShown.Count > count)
             {
@@ -1024,7 +1024,8 @@ public sealed class QueueUi
             var tip = r.Tasks != null
                 ? ("Mastery Tasks for this Recipe", limited ? warning + "\n\n" + r.Tasks : runsOut != null ? runsOut + "\n\n" + r.Tasks : r.Tasks)
                 : limited ? ("Not Enough Materials", warning)
-                : runsOut != null ? ("Until Materials Run Out", runsOut) : ("", "");
+                : runsOut != null ? ("Until Materials Run Out", runsOut)
+                : r.SlayerLog != null ? ("Slayer Log", r.SlayerLog) : ("", "");
             if (i < _rowTips.Count) _rowTips[i] = tip;
             // Highlighted: the running entry, or (stopped/paused) the entry Start will begin with.
             bool highlight = r.Current || (!running && count > 0 && i == next);
@@ -1088,6 +1089,28 @@ public sealed class QueueUi
             }
         }
         if (_tip.Visible) _tip.Visible = false;
+    }
+
+    /// <summary>A slayer entry's log for the hover box: totals, then the latest events (newest first).</summary>
+    private static string? SlayerLogBbcode(SlayerLog? log)
+    {
+        if (log == null || log.Lines.Count == 0) return null;
+        var sb = new System.Text.StringBuilder();
+        var totals = new List<string>();
+        if (log.Rerolls > 0) totals.Add($"Rerolled {log.Rerolls:N0} {(log.Rerolls == 1 ? "time" : "times")}");
+        if (log.Extensions > 0) totals.Add($"Extended {log.Extensions:N0} {(log.Extensions == 1 ? "task" : "tasks")}");
+        sb.Append(string.Join("  ·  ", totals));
+        if (log.Spent.Count > 0)
+            sb.Append($"\n[color={TipDim}]Spent {string.Join(", ", log.Spent.Select(kv => $"{kv.Value:N0} {kv.Key}"))}[/color]");
+        sb.Append("\n\n[table=2]");
+        for (int i = log.Lines.Count - 1; i >= 0; i--)
+        {
+            var line = log.Lines[i];
+            var local = line.Utc.ToLocalTime();
+            string when = local.Date == DateTime.Today ? $"{local:HH:mm}" : $"{local:MMM d, HH:mm}";
+            sb.Append($"[cell][color={TipDim}]{when}[/color]   [/cell][cell]{line.Text}[/cell]");
+        }
+        return sb.Append("[/table]").ToString();
     }
 
     /// <summary>Mastery tasks as a 3-column table: the game's description (with icons), % done, estimate.</summary>

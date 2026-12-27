@@ -47,6 +47,8 @@ public sealed class SavedEntry
     public SavedProgress? Progress { get; set; }
     /// <summary>Slayer entries: monsters to reroll away from / tasks to extend.</summary>
     public SlayerRules? Slayer { get; set; }
+    /// <summary>Slayer entries: what the rules did so far (rerolls, extensions, latest events).</summary>
+    public SlayerLog? SlayerLog { get; set; }
 }
 
 /// <summary>Slayer task rules (enemy ids): reroll a task for a "don't fight" monster, extend tasks for "extend" ones.</summary>
@@ -56,6 +58,47 @@ public sealed class SlayerRules
     public List<string> Extend { get; set; } = new();
     public bool IsEmpty => Skip.Count == 0 && Extend.Count == 0;
     public SlayerRules Copy() => new() { Skip = new List<string>(Skip), Extend = new List<string>(Extend) };
+}
+
+/// <summary>
+/// What a slayer entry's rules did: reroll/extension counts, currency spent, and the latest events
+/// (newest last). Kept with the entry in the queue file; each event is also appended to slayer_*.log.
+/// </summary>
+public sealed class SlayerLog
+{
+    public const int MaxLines = 15;
+
+    public int Rerolls { get; set; }
+    public int Extensions { get; set; }
+    /// <summary>Currency spent, by currency display name.</summary>
+    public Dictionary<string, long> Spent { get; set; } = new();
+    public List<SlayerLogLine> Lines { get; set; } = new();
+
+    /// <summary>Set by QueueManager: appends one line to the character's slayer log file.</summary>
+    [System.Text.Json.Serialization.JsonIgnore] internal static Action<string>? FileSink;
+
+    internal void Add(string text, string? currency, long spent)
+    {
+        if (currency != null && spent > 0) Spent[currency] = (Spent.TryGetValue(currency, out var s) ? s : 0) + spent;
+        Lines.Add(new SlayerLogLine { Utc = DateTime.UtcNow, Text = text });
+        if (Lines.Count > MaxLines) Lines.RemoveRange(0, Lines.Count - MaxLines);
+        try { FileSink?.Invoke(text); } catch (Exception) { /* the log file is best effort */ }
+    }
+
+    /// <summary>"skipped 12, extended 3" (empty when nothing happened yet).</summary>
+    public string Counts()
+    {
+        var parts = new List<string>();
+        if (Rerolls > 0) parts.Add($"rerolled {Rerolls:N0}");
+        if (Extensions > 0) parts.Add($"extended {Extensions:N0}");
+        return string.Join(", ", parts);
+    }
+}
+
+public sealed class SlayerLogLine
+{
+    public DateTime Utc { get; set; }
+    public string Text { get; set; } = "";
 }
 
 /// <summary>Counted progress of an unfinished entry (actions, time, game goal such as Products Gained).</summary>
@@ -108,6 +151,8 @@ public sealed class QueueEntry
     public string? StopLabel { get; set; }
     /// <summary>Slayer entries: reroll/extend rules (null = none).</summary>
     public SlayerRules? Slayer { get; set; }
+    /// <summary>Slayer entries: what the rules did (null until they first do something).</summary>
+    public SlayerLog? SlayerLog { get; set; }
 
     // Resolved at runtime (null when the save doesn't have this content).
     public ActionComponent? Component { get; set; }
@@ -373,7 +418,7 @@ public sealed class QueueEntry
         EntityId = EntityId, ComponentId = ComponentId, TargetKey = TargetKey,
         Label = Label, Kind = Kind, Amount = Amount,
         OptionType = OptionType, ItemId = ItemId, StopLabel = StopLabel,
-        Progress = Carried, Slayer = Slayer,
+        Progress = Carried, Slayer = Slayer, SlayerLog = SlayerLog,
     };
 
     /// <summary>" · don't fight 3, extend 2" for slayer entries with rules, else "".</summary>
@@ -383,7 +428,8 @@ public sealed class QueueEntry
         var parts = new List<string>();
         if (r.Skip.Count > 0) parts.Add($"don't fight {r.Skip.Count}");
         if (r.Extend.Count > 0) parts.Add($"extend {r.Extend.Count}");
-        return "  ·  " + string.Join(", ", parts);
+        string done = SlayerLog?.Counts() ?? "";
+        return "  ·  " + string.Join(", ", parts) + (done.Length > 0 ? $"  ·  {done}" : "");
     }
 }
 

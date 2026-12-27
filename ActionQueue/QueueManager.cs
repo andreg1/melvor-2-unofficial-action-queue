@@ -128,6 +128,7 @@ public sealed class QueueManager
             SaveManager.LocalSaved += GameSavedHandler;
 
             _savePath = BuildSavePath(game);
+            SlayerLog.FileSink = AppendSlayerLog;
             var run = LoadFromDisk();
             Status = _entries.Count == 0 ? "Pick a skill and target, then press \"Add\"." : "Ready.";
             if (run != null) TryResume(game, run);
@@ -146,6 +147,7 @@ public sealed class QueueManager
             _actionPerformed = null;
             UnsubscribeCombat();
             CombatAdapter.Game = null;
+            SlayerLog.FileSink = null;
             _game = null;
             foreach (var e in _entries) e.EndRun();
             _entries.Clear();
@@ -401,7 +403,7 @@ public sealed class QueueManager
             EntityId = s.EntityId, ComponentId = s.ComponentId, TargetKey = s.TargetKey,
             Label = s.Label, Kind = s.Kind, Amount = s.Amount,
             OptionType = s.OptionType, ItemId = s.ItemId, StopLabel = s.StopLabel,
-            Carried = s.Progress, Slayer = s.Slayer,
+            Carried = s.Progress, Slayer = s.Slayer, SlayerLog = s.SlayerLog,
         };
         Resolve(entry);
         return entry;
@@ -427,6 +429,7 @@ public sealed class QueueManager
                 var saved = _entries[i].ToSaved();
                 // The running entry's progress so far (616/4,800 ...), so it carries on when loaded.
                 if (Running && i == CurrentIndex && _entries[i].SnapshotProgress() is { } live) saved.Progress = live;
+                saved.SlayerLog = null; // a loaded saved queue starts a fresh slayer log
                 entries.Add(saved);
             }
             queue = new NamedQueue { Name = name, Loop = Loop, SavedAtUtc = DateTime.UtcNow, Entries = entries };
@@ -573,7 +576,7 @@ public sealed class QueueManager
                 {
                     // Slayer: a new task may need a reroll or an extension before Maintain goes to fight it.
                     if (current.Target is CombatTarget { Kind: CombatKind.Slayer } slayer && current.IsRunning
-                        && CombatAdapter.ApplySlayerRules(slayer, current.Slayer) is { } refused)
+                        && CombatAdapter.ApplySlayerRules(slayer, current.Slayer, () => { _saveRequested = true; return current.SlayerLog ??= new SlayerLog(); }) is { } refused)
                     {
                         current.LastError = refused;
                         current.Component.TryStop(force: true); // the queue moves on
@@ -675,7 +678,7 @@ public sealed class QueueManager
         {
             // Slayer: get a task the rules allow (rerolling "don't fight" monsters) before going to fight it.
             if (entry.Target is CombatTarget { Kind: CombatKind.Slayer } slayer
-                && CombatAdapter.ApplySlayerRules(slayer, entry.Slayer) is { } refused)
+                && CombatAdapter.ApplySlayerRules(slayer, entry.Slayer, () => { _saveRequested = true; return entry.SlayerLog ??= new SlayerLog(); }) is { } refused)
             {
                 entry.EndRun();
                 entry.LastError = refused;
@@ -924,6 +927,14 @@ public sealed class QueueManager
         string name = string.IsNullOrWhiteSpace(game.CharacterName) ? "default" : game.CharacterName;
         foreach (var c in Path.GetInvalidFileNameChars()) name = name.Replace(c, '_');
         return Path.Combine(ModEntry.DataDirectory, $"queue_{name}.json");
+    }
+
+    /// <summary>One line in slayer_&lt;character&gt;.log, next to the queue file (none in the self-test's scratch queue).</summary>
+    private void AppendSlayerLog(string text)
+    {
+        if (_savePath is not { } path) return;
+        string file = Path.Combine(Path.GetDirectoryName(path)!, "slayer_" + Path.GetFileNameWithoutExtension(path)["queue_".Length..] + ".log");
+        File.AppendAllText(file, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss}  {text}{System.Environment.NewLine}");
     }
 
     private SavedRun? LoadFromDisk()
