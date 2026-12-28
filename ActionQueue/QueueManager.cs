@@ -51,6 +51,14 @@ public sealed class QueueManager
     private string? _diedFighting;
 
     public IReadOnlyList<QueueEntry> Entries => _entries;
+
+    // Draft: a saved queue being built in the panel while the live queue keeps running. No run state.
+    private List<QueueEntry>? _draft;
+    private (List<QueueEntry>? entries, string name, bool loop)? _draftStash; // set aside during the self-test
+    public bool HasDraft => _draft != null;
+    public IReadOnlyList<QueueEntry> DraftEntries => (IReadOnlyList<QueueEntry>?)_draft ?? Array.Empty<QueueEntry>();
+    public string DraftName { get; private set; } = "";
+    public bool DraftLoop { get; private set; }
     public int CurrentIndex { get; private set; } = -1;
     public bool Running { get; private set; }
     public bool Loop { get; private set; }
@@ -151,6 +159,7 @@ public sealed class QueueManager
             _game = null;
             foreach (var e in _entries) e.EndRun();
             _entries.Clear();
+            _draft = null; // it's on disk with the queue
             CurrentIndex = -1; _startAt = -1;
             Running = false;
             _lastRun = null;
@@ -459,6 +468,130 @@ public sealed class QueueManager
         return entry;
     }
 
+    // ------------------------------------------------------------------ draft (saved queue being built)
+
+    /// <summary>Starts an empty draft (replacing any open one).</summary>
+    public string NewDraft(string name)
+    {
+        name = name.Trim();
+        if (name.Length == 0) return "Type a name for the new saved queue first.";
+        lock (Sync)
+        {
+            if (_game == null) return "No save loaded.";
+            _draft = new List<QueueEntry>();
+            DraftName = name;
+            DraftLoop = false;
+            Changed();
+            return $"Building \"{name}\": add entries with the picker, then press Save. The running queue isn't affected.";
+        }
+    }
+
+    public string DraftAdd(ActionComponent component, object target, StopChoice stop, bool atStart)
+    {
+        lock (Sync)
+        {
+            if (_game == null || _draft == null) return "No saved queue is being built.";
+            var adapter = Adapters.For(component);
+            if (adapter == null) return $"{component.Entity.DisplayName.Text} isn't supported by the queue yet.";
+            var entry = CreateEntry(component, adapter, target, stop);
+            if (atStart) _draft.Insert(0, entry); else _draft.Add(entry);
+            Changed();
+            return $"Added to \"{DraftName}\": {entry.Label}";
+        }
+    }
+
+    public void DraftRemove(int index)
+    {
+        lock (Sync)
+        {
+            if (_draft == null || index < 0 || index >= _draft.Count) return;
+            _draft.RemoveAt(index);
+            Changed();
+        }
+    }
+
+    public void DraftMove(int index, int delta)
+    {
+        lock (Sync)
+        {
+            int to = index + delta;
+            if (_draft == null || index < 0 || index >= _draft.Count || to < 0 || to >= _draft.Count) return;
+            (_draft[index], _draft[to]) = (_draft[to], _draft[index]);
+            Changed();
+        }
+    }
+
+    public string DraftReplace(QueueEntry old, ActionComponent component, object target, StopChoice stop)
+    {
+        lock (Sync)
+        {
+            if (_game == null || _draft == null) return "No saved queue is being built.";
+            int index = _draft.IndexOf(old);
+            if (index < 0) return "That entry is no longer in the queue.";
+            var adapter = Adapters.For(component);
+            if (adapter == null) return $"{component.Entity.DisplayName.Text} isn't supported by the queue yet.";
+            var entry = CreateEntry(component, adapter, target, stop);
+            _draft[index] = entry;
+            Changed();
+            return $"Updated {index + 1}. {entry.Label}";
+        }
+    }
+
+    public void DraftClear()
+    {
+        lock (Sync)
+        {
+            if (_draft == null) return;
+            _draft.Clear();
+            Changed();
+        }
+    }
+
+    public void SetDraftLoop(bool on)
+    {
+        lock (Sync)
+        {
+            if (_draft == null || DraftLoop == on) return;
+            DraftLoop = on;
+            Changed();
+        }
+    }
+
+    /// <summary>Saves the draft as a saved queue (it stays open for more changes).</summary>
+    public string SaveDraft(string name)
+    {
+        name = name.Trim();
+        if (name.Length == 0) return "Type a name for the saved queue first.";
+        NamedQueue queue;
+        lock (Sync)
+        {
+            if (_draft == null) return "No saved queue is being built.";
+            if (_draft.Count == 0) return "Add some entries first.";
+            var entries = _draft.Select(e =>
+            {
+                var saved = e.ToSaved();
+                saved.Progress = null;
+                saved.SlayerLog = null;
+                return saved;
+            }).ToList();
+            queue = new NamedQueue { Name = name, Loop = DraftLoop, SavedAtUtc = DateTime.UtcNow, Entries = entries };
+            if (DraftName != name) { DraftName = name; Changed(); }
+        }
+        if (SavedQueues.Put(queue) is not { } replaced) return "Couldn't write the saved queues file (see log).";
+        return $"{(replaced ? "Updated" : "Saved")} \"{name}\" ({queue.Entries.Count} entries).";
+    }
+
+    /// <summary>Discards the draft (what was saved stays saved).</summary>
+    public void CloseDraft()
+    {
+        lock (Sync)
+        {
+            if (_draft == null) return;
+            _draft = null;
+            Changed();
+        }
+    }
+
     /// <summary>Saves the current queue under a name for later (replacing one with the same name).</summary>
     public string SaveQueueAs(string name)
     {
@@ -568,6 +701,8 @@ public sealed class QueueManager
             FlushSave();
             Current?.EndRun();
             _stash = (new List<QueueEntry>(_entries), Loop, _savePath);
+            _draftStash = (_draft, DraftName, DraftLoop);
+            _draft = null;
             _savePath = null;
             _entries.Clear();
             Loop = false;
@@ -588,6 +723,7 @@ public sealed class QueueManager
             Loop = s.loop;
             _savePath = s.path;
             _stash = null;
+            if (_draftStash is { } d) { _draft = d.entries; DraftName = d.name; DraftLoop = d.loop; _draftStash = null; }
             _saveRequested = false;
             CurrentIndex = -1; _startAt = -1;
             Running = false;
@@ -995,6 +1131,7 @@ public sealed class QueueManager
         Loop = false; // per character; never inherit the previous character's setting
         _lastRun = null;
         _resumePending = false;
+        _draft = null;
         if (_savePath == null || !File.Exists(_savePath)) return null;
         try
         {
@@ -1002,6 +1139,12 @@ public sealed class QueueManager
             if (saved == null) return null;
             Loop = saved.Loop;
             foreach (var s in saved.Entries) _entries.Add(FromSaved(s));
+            if (saved.Draft is { } draft)
+            {
+                _draft = draft.Entries.Select(FromSaved).ToList();
+                DraftName = draft.Name;
+                DraftLoop = draft.Loop;
+            }
             return saved.Run;
         }
         catch (Exception e)
@@ -1030,7 +1173,11 @@ public sealed class QueueManager
             try
             {
                 // Progress is only ever written as of the last game save, so it matches the game's state on load.
-                string json = JsonSerializer.Serialize(new SavedQueue { Loop = Loop, Entries = _entries.Select(e => e.ToSaved()).ToList(), Run = _lastRun }, s_json);
+                string json = JsonSerializer.Serialize(new SavedQueue
+                {
+                    Loop = Loop, Entries = _entries.Select(e => e.ToSaved()).ToList(), Run = _lastRun,
+                    Draft = _draft == null ? null : new NamedQueue { Name = DraftName, Loop = DraftLoop, Entries = _draft.Select(e => e.ToSaved()).ToList() },
+                }, s_json);
                 Directory.CreateDirectory(Path.GetDirectoryName(path)!);
                 // Write a temp file and swap it in: a crash mid-write can't leave a truncated queue file.
                 string temp = path + ".tmp";

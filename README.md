@@ -99,6 +99,13 @@ Footer controls:
 - **Saved…** opens the saved queues:
   - type a name and press **Save** to keep the queue for later. It saves from the current entry on,
     with the current entry's progress (e.g. 616/4,800), and leaves out entries already done.
+  - type a name and press **New** to build a saved queue from scratch while the current queue keeps
+    running. The list switches to the new queue (a "Building saved queue" banner on top): the picker,
+    row editing and `^` `v` `x` work on it, with estimates as if it started now. Status, Pause and
+    Skip still control the running queue, and the minimized view shows it. **Save** stores it (it
+    stays open for more changes; rename it in the banner to save a copy), **Close** goes back to the
+    running queue (click twice if there are unsaved changes). An unsaved queue is kept if you close
+    the game.
   - pick a saved queue and press **Load** to replace the current queue with it, or **Append** to add it to the end.
   - **Delete** (click twice) removes a saved queue.
   - Saved queues are shared by all your characters (`saved_queues.json`).

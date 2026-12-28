@@ -119,6 +119,8 @@ public sealed class SavedQueue
     public List<SavedEntry> Entries { get; set; } = new();
     /// <summary>Queue progress at the moment the game last saved (null when it wasn't running).</summary>
     public SavedRun? Run { get; set; }
+    /// <summary>A saved queue being built in the panel (not saved yet), kept until saved or closed.</summary>
+    public NamedQueue? Draft { get; set; }
 }
 
 /// <summary>

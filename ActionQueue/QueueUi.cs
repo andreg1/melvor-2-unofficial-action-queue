@@ -61,6 +61,15 @@ public sealed class QueueUi
     private QueueEntry? _editing;
     private readonly HBoxContainer _addRow, _editRow;
     private object? _preferTarget;
+    // Draft: a saved queue being built while the live queue runs (the list and picker act on it).
+    private readonly VBoxContainer _draftBanner;
+    private readonly LineEdit _draftName;
+    private readonly CheckBox _draftLoop;
+    private readonly Button _draftClose;
+    private bool _draftView;
+    private bool _draftDirty = true; // a draft restored from disk may hold unsaved changes
+    private ulong _closeArmedUntil;
+    private bool DraftView => _manager.HasDraft && !_settings.Minimized;
     private (string key, double amount, string? itemId)? _preferStop;
     private readonly Label _selectedName;
     private readonly HBoxContainer _updateRow;
@@ -315,6 +324,35 @@ public sealed class QueueUi
         _editRow.AddChild(cancelEdit);
         root.AddChild(_editRow);
 
+        // Draft banner: shown while a saved queue is being built (the list below is the draft).
+        _draftBanner = new VBoxContainer { Visible = false };
+        _draftBanner.AddThemeConstantOverride("separation", 4);
+        var draftTop = new HBoxContainer();
+        draftTop.AddThemeConstantOverride("separation", 6);
+        var draftTitle = new Label { Text = "Building saved queue:" };
+        draftTitle.AddThemeColorOverride("font_color", Accent);
+        draftTop.AddChild(draftTitle);
+        _draftName = new LineEdit { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, MaxLength = 60, PlaceholderText = "Name…" };
+        draftTop.AddChild(_draftName);
+        _draftBanner.AddChild(draftTop);
+        var draftButtons = new HBoxContainer();
+        draftButtons.AddThemeConstantOverride("separation", 6);
+        _draftLoop = new CheckBox { Text = "Loop", FocusMode = Control.FocusModeEnum.None };
+        _draftLoop.Toggled += on => { _manager.SetDraftLoop(on); _draftDirty = true; };
+        draftButtons.AddChild(_draftLoop);
+        var draftHint = new Label { Text = "The running queue isn't affected.", SizeFlagsHorizontal = Control.SizeFlags.ExpandFill, ClipText = true };
+        draftHint.AddThemeFontSizeOverride("font_size", 12);
+        draftHint.AddThemeColorOverride("font_color", Muted);
+        draftButtons.AddChild(draftHint);
+        var draftSave = GameStyle.Variation(new Button { Text = "Save", FocusMode = Control.FocusModeEnum.None, CustomMinimumSize = new Vector2(80, 0) }, GameStyle.GreenButton);
+        draftSave.Pressed += SaveDraftPressed;
+        draftButtons.AddChild(draftSave);
+        _draftClose = GameStyle.Variation(new Button { Text = "Close", FocusMode = Control.FocusModeEnum.None, CustomMinimumSize = new Vector2(84, 0) }, GameStyle.CancelButton);
+        _draftClose.Pressed += CloseDraftPressed;
+        draftButtons.AddChild(_draftClose);
+        _draftBanner.AddChild(draftButtons);
+        root.AddChild(_draftBanner);
+
         // list
         var scroll = new ScrollContainer { CustomMinimumSize = new Vector2(0, 360), HorizontalScrollMode = ScrollContainer.ScrollMode.Disabled };
         _rows = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
@@ -328,7 +366,7 @@ public sealed class QueueUi
         _fullOnly.Add(listPanel);
         _empty = new Label
         {
-            Text = "The queue is empty.\n\n1. Pick a skill and what to do above.\n2. Pick a stop condition and press \"Add to end\" (or \"Add to start\"). Nothing is interrupted.\n3. Repeat, then press Start.",
+            Text = EmptyText,
             AutowrapMode = TextServer.AutowrapMode.WordSmart,
         };
         _empty.AddThemeColorOverride("font_color", Muted);
@@ -365,6 +403,11 @@ public sealed class QueueUi
         var saveButton = GameStyle.Variation(new Button { Text = "Save", FocusMode = Control.FocusModeEnum.None, CustomMinimumSize = new Vector2(80, 0) }, GameStyle.GreenButton);
         saveButton.Pressed += SaveCurrentQueue;
         saveRow.AddChild(saveButton);
+        // New: build a saved queue from scratch without touching the running one.
+        var newButton = GameStyle.Variation(new Button { Text = "New", FocusMode = Control.FocusModeEnum.None, CustomMinimumSize = new Vector2(70, 0) }, GameStyle.Button);
+        newButton.TooltipText = "Build a new saved queue with this name. The running queue isn't affected.";
+        newButton.Pressed += NewDraftPressed;
+        saveRow.AddChild(newButton);
         _savedBox.AddChild(saveRow);
 
         var loadRow = new HBoxContainer();
@@ -411,9 +454,7 @@ public sealed class QueueUi
         bool min = _settings.Minimized;
         if (min) { _skill.Close(revert: true); _target.Close(revert: true); }
         foreach (var c in _fullOnly) c.Visible = !min;
-        _addRow.Visible = !min && _editing == null;
-        _editRow.Visible = !min && _editing != null;
-        _savedBox.Visible = !min && _savedToggle.ButtonPressed;
+        ApplyChrome();
         _minimize.Text = min ? "+" : "–";
         _panel.CustomMinimumSize = new Vector2(min ? 360 : PanelWidth, 0);
         _status.CustomMinimumSize = new Vector2(min ? 320 : PanelWidth - 40, 0);
@@ -696,7 +737,11 @@ public sealed class QueueUi
     private void BeginEdit(int index)
     {
         QueueEntry? entry;
-        lock (_manager.Sync) entry = index >= 0 && index < _manager.Entries.Count ? _manager.Entries[index] : null;
+        lock (_manager.Sync)
+        {
+            var list = DraftView ? _manager.DraftEntries : _manager.Entries;
+            entry = index >= 0 && index < list.Count ? list[index] : null;
+        }
         if (entry == null) return;
         if (!entry.IsResolved) { Flash("This entry's skill or target isn't available in this save, so it can't be edited."); return; }
         int skill = _skills.FindIndex(c => ReferenceEquals(c, entry.Component));
@@ -739,19 +784,96 @@ public sealed class QueueUi
         if (message != null) Flash(message);
     }
 
+    private const string EmptyText = "The queue is empty.\n\n1. Pick a skill and what to do above.\n2. Pick a stop condition and press \"Add to end\" (or \"Add to start\"). Nothing is interrupted.\n3. Repeat, then press Start.";
+
     private void ApplyEditMode()
     {
+        ApplyChrome();
+        _seenRevision = -1; // redraw the rows (edit marker)
+    }
+
+    /// <summary>Which controls show: add or edit buttons, and the draft banner instead of the live queue's Clear/Saved…/Loop.</summary>
+    private void ApplyChrome()
+    {
         bool min = _settings.Minimized;
+        bool draft = !min && _manager.HasDraft;
         _addRow.Visible = !min && _editing == null;
         _editRow.Visible = !min && _editing != null;
-        _seenRevision = -1; // redraw the rows (edit marker)
+        _draftBanner.Visible = draft;
+        _clear.Visible = !min && !draft;
+        _loop.Visible = !min && !draft;
+        _savedToggle.Visible = !min && !draft;
+        _savedBox.Visible = !min && !draft && _savedToggle.ButtonPressed;
+        Callable.From(() => _panel.ResetSize()).CallDeferred();
+    }
+
+    // ------------------------------------------------------------------ draft
+
+    private void NewDraftPressed()
+    {
+        string name = _saveName.Text.Trim();
+        string result = _manager.NewDraft(name);
+        Flash(result);
+        if (!_manager.HasDraft) return;
+        _saveName.ReleaseFocus();
+        _savedToggle.ButtonPressed = false;
+        _draftDirty = false;
+        SyncDraftView();
+    }
+
+    private void SaveDraftPressed()
+    {
+        string name = _draftName.Text.Trim();
+        string result = _manager.SaveDraft(name);
+        Flash(result);
+        if (result.StartsWith("Saved") || result.StartsWith("Updated")) { _draftDirty = false; RefreshSavedList(select: name); }
+        _draftName.ReleaseFocus();
+    }
+
+    /// <summary>Close discards the draft; with unsaved changes it needs a second click within 3 s.</summary>
+    private void CloseDraftPressed()
+    {
+        if (_draftDirty && _manager.DraftEntries.Count > 0 && Time.GetTicksMsec() > _closeArmedUntil)
+        {
+            _closeArmedUntil = Time.GetTicksMsec() + 3000;
+            _draftClose.Text = "Discard?";
+            Flash("Unsaved changes: press again to discard them, or Save first.");
+            return;
+        }
+        _closeArmedUntil = 0;
+        _draftClose.Text = "Close";
+        _manager.CloseDraft();
+        SyncDraftView();
+        Flash("Closed the saved queue. Back to the running queue.");
+    }
+
+    /// <summary>Switches the list and controls between the live queue and the draft when that changes.</summary>
+    private void SyncDraftView()
+    {
+        bool view = DraftView;
+        if (view == _draftView) return;
+        _draftView = view;
+        if (_editing != null) { _editing = null; RefreshStopOptions(force: true); }
+        _empty.Text = view
+            ? "This saved queue is empty.\n\nPick a skill and what to do above, then press \"Add to end\". Press Save when it's ready; the running queue isn't affected."
+            : EmptyText;
+        if (view)
+        {
+            _draftName.Text = _manager.DraftName;
+            _draftLoop.SetPressedNoSignal(_manager.DraftLoop);
+        }
+        ApplyChrome();
+        _rowsSignature = "\u0001";
+        _seenRevision = -1;
     }
 
     private void SaveEditPressed()
     {
         if (_editing is not { } entry) return;
         if (PickedEntry() is not { } picked) return;
-        string result = _manager.ReplaceEntry(entry, picked.comp, picked.target, picked.choice);
+        string result;
+        if (DraftView) { result = _manager.DraftReplace(entry, picked.comp, picked.target, picked.choice); _draftDirty = true; }
+        else result = _manager.ReplaceEntry(entry, picked.comp, picked.target, picked.choice);
         EndEdit(result);
     }
 
@@ -759,6 +881,12 @@ public sealed class QueueUi
     {
         if (PickedEntry() is not { } picked) return;
         var (comp, target, choice) = picked;
+        if (DraftView)
+        {
+            Flash(_manager.DraftAdd(comp, target, choice, atStart));
+            _draftDirty = true;
+            return;
+        }
         string added = _manager.AddTarget(comp, target, choice, atStart);
         if (SelectedStop?.Option is { IsConfigurationValid: false })
             added += ". Already met right now: it runs only if earlier entries change that, otherwise it's skipped.";
@@ -1034,42 +1162,49 @@ public sealed class QueueUi
 
         if (_flashMessage != null && Time.GetTicksMsec() > _flashUntil) { _flashMessage = null; _seenRevision = -1; }
         if (_deleteArmedUntil != 0 && Time.GetTicksMsec() > _deleteArmedUntil) DisarmDelete();
+        if (_closeArmedUntil != 0 && Time.GetTicksMsec() > _closeArmedUntil) { _closeArmedUntil = 0; _draftClose.Text = "Close"; }
+        SyncDraftView();
 
         if (_manager.Revision == _seenRevision) return;
         _seenRevision = _manager.Revision;
 
         // Snapshot under the lock (the queue may be advancing on the offline-progress thread).
         List<RowView> rows;
-        bool running, loop, bound, editGone;
+        bool running, loop, bound, editGone, liveRunning;
         string status;
-        int current, count, next, startAt;
+        int current, count, next, startAt, liveCount;
+        bool draftView = _draftView;
         lock (_manager.Sync)
         {
-            running = _manager.Running;
-            loop = _manager.Loop;
+            // The live queue drives the status and Start/Pause/Skip; the list shows the draft when one is open.
+            liveRunning = _manager.Running;
+            liveCount = _manager.Entries.Count;
             bound = _manager.IsBound;
             status = _manager.Status;
-            current = _manager.CurrentIndex;
-            count = _manager.Entries.Count;
-            editGone = _editing != null && (!bound || !_manager.Entries.Contains(_editing));
-            next = _manager.NextIndex;
-            startAt = _manager.StartAt;
+            var list = draftView ? _manager.DraftEntries : _manager.Entries;
+            running = !draftView && liveRunning;
+            loop = draftView ? _manager.DraftLoop : _manager.Loop;
+            current = draftView ? -1 : _manager.CurrentIndex;
+            count = list.Count;
+            editGone = _editing != null && (!bound || !list.Contains(_editing));
+            next = draftView ? 0 : _manager.NextIndex;
+            startAt = draftView ? -1 : _manager.StartAt;
             rows = new List<RowView>(count);
             // Estimated in queue order, so each entry sees what earlier entries make and use.
             // Entries before the queue's position are done for this pass: no estimate.
             // Recomputed at most once a second (reflection over game data), or when the queue's shape changes.
-            string estimateKey = $"{count}|{next}|{current}|{running}|{_rowsSignature}";
+            string estimateKey = $"{draftView}|{count}|{next}|{current}|{running}|{_rowsSignature}";
             long nowMs = System.Environment.TickCount64;
             if (_estimates == null || estimateKey != _estimateKey || nowMs - _estimatedAt > 1000)
             {
-                _estimates = Estimator.ForQueue(_manager.Entries, next, current, running);
+                _estimates = Estimator.ForQueue(list, next, current, running);
                 _estimateKey = estimateKey;
                 _estimatedAt = nowMs;
             }
             var estimates = _estimates;
             for (int i = 0; i < count; i++)
             {
-                var e = _manager.Entries[i];
+                var e = list[i];
                 _manager.RefreshPresentation(e);
                 bool isCurrent = running && i == current;
                 Eta? eta = estimates[i] is { } est ? Steady(e, est.eta, isCurrent) : null;
@@ -1079,30 +1214,31 @@ public sealed class QueueUi
             }
             if (_etaShown.Count > count)
             {
-                var live = new HashSet<QueueEntry>(_manager.Entries, ReferenceEqualityComparer.Instance);
+                var live = new HashSet<QueueEntry>(_manager.Entries.Concat(_manager.DraftEntries), ReferenceEqualityComparer.Instance);
                 foreach (var gone in _etaShown.Keys.Where(k => !live.Contains(k)).ToList()) _etaShown.Remove(gone);
             }
         }
 
         _status.Text = _flashMessage ?? status;
-        _status.AddThemeColorOverride("font_color", _flashMessage != null ? Accent : running ? new Color(0.55f, 0.85f, 0.55f) : Muted);
-        _startPause.Text = running ? "Pause" : "Start";
-        _startPause.Disabled = !bound || (count == 0 && !running);
-        _skip.Disabled = !running;
+        _status.AddThemeColorOverride("font_color", _flashMessage != null ? Accent : liveRunning ? new Color(0.55f, 0.85f, 0.55f) : Muted);
+        _startPause.Text = liveRunning ? "Pause" : "Start";
+        _startPause.Disabled = !bound || (liveCount == 0 && !liveRunning);
+        _skip.Disabled = !liveRunning;
         _clear.Disabled = count == 0;
         _add.Disabled = !bound;
         if (editGone) EndEdit("The entry being edited left the queue: edit cancelled.");
         _addStart.Disabled = !bound;
-        _loop.SetPressedNoSignal(loop);
+        if (draftView) _draftLoop.SetPressedNoSignal(loop); else _loop.SetPressedNoSignal(loop);
         bool showMini = _settings.Minimized && running && current >= 0 && current < rows.Count;
         _mini.Visible = showMini;
         if (showMini) _mini.Text = WithEta(rows[current].Condition, rows[current].Eta);
         _eta.Text = TotalText(rows, next, running, loop);
+        if (draftView) _eta.Text = _eta.Text.Replace("Queue length", "Saved queue length").Replace("Time left: can't", "Saved queue length: can't");
         _eta.Visible = count > 0 && _eta.Text.Length > 0;
 
         if (!_panel.Visible) return;
 
-        string signature = string.Join("\n", rows.Select(r => r.Label + r.Resolved)) + "#" + count;
+        string signature = string.Join("\n", rows.Select(r => r.Label + r.Resolved)) + "#" + count + (draftView ? "#draft" : "");
         if (signature != _rowsSignature)
         {
             _rowsSignature = signature;
@@ -1127,7 +1263,7 @@ public sealed class QueueUi
                 : r.SlayerLog != null ? ("Slayer Log", r.SlayerLog) : ("", "");
             if (i < _rowTips.Count) _rowTips[i] = tip;
             // Highlighted: the running entry, or (stopped/paused) the entry Start will begin with.
-            bool highlight = r.Current || (!running && count > 0 && i == next);
+            bool highlight = r.Current || (!running && !draftView && count > 0 && i == next);
             bool chosenNext = running && i == startAt && !r.Current;
             cond.AddThemeColorOverride("font_color", highlight ? Accent : r.Error != null || !r.Resolved ? ErrorColor : Muted);
             marker.Text = r.Editing ? "edit" : r.Current ? ">" : chosenNext ? "next" : $"{i + 1}.";
@@ -1344,9 +1480,9 @@ public sealed class QueueUi
                 VerticalAlignment = VerticalAlignment.Center };
             line.AddChild(etaLabel);
 
-            line.AddChild(SmallButton("^", "Move up", () => _manager.Move(index, -1)));
-            line.AddChild(SmallButton("v", "Move down", () => _manager.Move(index, +1)));
-            line.AddChild(SmallButton("x", "Remove", () => _manager.Remove(index)));
+            line.AddChild(SmallButton("^", "Move up", () => { if (DraftView) { _manager.DraftMove(index, -1); _draftDirty = true; } else _manager.Move(index, -1); }));
+            line.AddChild(SmallButton("v", "Move down", () => { if (DraftView) { _manager.DraftMove(index, +1); _draftDirty = true; } else _manager.Move(index, +1); }));
+            line.AddChild(SmallButton("x", "Remove", () => { if (DraftView) { _manager.DraftRemove(index); _draftDirty = true; } else _manager.Remove(index); }));
 
             _rows.AddChild(bg);
             _rowWidgets.Add((cond, marker, bg, etaLabel));
