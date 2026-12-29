@@ -77,6 +77,13 @@ public sealed class QueueUi
     /// <summary>Mastery task table shown under the stop condition for the mastery stops (null otherwise).</summary>
     private RichTextLabel? _stopTasks;
     private ulong _stopTasksAt;
+    /// <summary>"Specific Mastery Tasks": the checklist grid (null otherwise), its rows by task id, and the ticked ids.</summary>
+    private GridContainer? _taskGrid;
+    private Label? _chosenSummary;
+    private readonly Dictionary<string, (Label progress, Label eta)> _taskRows = new();
+    private readonly HashSet<string> _chosenTasks = new();
+    /// <summary>Editing an entry: its picked task ids, ticked when the stop list is rebuilt.</summary>
+    private List<string>? _preferTasks;
     private readonly Button _savedToggle;
     private readonly VBoxContainer _savedBox;
     private readonly LineEdit _saveName;
@@ -555,6 +562,9 @@ public sealed class QueueUi
         if (!force && ReferenceEquals(_stopFor.component, comp) && ReferenceEquals(_stopFor.target, target)) return;
         _stopFor = (comp, target);
         BuildSlayerRules(target as CombatTarget);
+        // Picked mastery tasks belong to one recipe.
+        _chosenTasks.Clear();
+        if (_preferTasks != null) _chosenTasks.UnionWith(_preferTasks);
 
         // Remember what the user had so it carries over to the new recipe.
         var previous = SelectedStop;
@@ -585,6 +595,8 @@ public sealed class QueueUi
                     _stopEntries.Add(new StopEntry("MasteryTasks",
                         $"Recipe Mastery Tasks ({done}/{tasks.Count} done)",
                         StopKind.MasteryTasks, null));
+                    if (done < tasks.Count)
+                        _stopEntries.Add(new StopEntry("MasteryChosen", "Specific Mastery Tasks…", StopKind.MasteryChosen, null));
                 }
             }
         }
@@ -642,8 +654,31 @@ public sealed class QueueUi
             child.QueueFree();
         }
         _stopTasks = null;
+        _taskGrid = null;
+        _chosenSummary = null;
+        _taskRows.Clear();
         var stop = SelectedStop;
         if (stop == null) return;
+
+        if (stop.Kind == StopKind.MasteryChosen)
+        {
+            // A checklist of the recipe's unfinished tasks: the entry runs until every ticked one is done.
+            var list = new VBoxContainer { SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            _chosenSummary = new Label { AutowrapMode = TextServer.AutowrapMode.WordSmart };
+            _chosenSummary.AddThemeFontSizeOverride("font_size", 13);
+            _chosenSummary.AddThemeColorOverride("font_color", Muted);
+            list.AddChild(_chosenSummary);
+            _taskGrid = new GridContainer { Columns = 4, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill };
+            _taskGrid.AddThemeConstantOverride("h_separation", 10);
+            _taskGrid.AddThemeConstantOverride("v_separation", 2);
+            list.AddChild(_taskGrid);
+            var box = new PanelContainer();
+            if (GameStyle.Inner() is { } inner) box.AddThemeStyleboxOverride("panel", inner);
+            box.AddChild(list);
+            _stopForm.AddChild(box);
+            RefreshStopTasks();
+            return;
+        }
 
         if (stop.Kind is StopKind.MasteryTask or StopKind.MasteryTasks)
         {
@@ -710,6 +745,9 @@ public sealed class QueueUi
                 return new StopChoice(StopKind.Minutes, _settings.Minutes, null, null, null);
             case { Kind: StopKind.MasteryUnlock or StopKind.MasteryTasks or StopKind.MasteryTask }:
                 return new StopChoice(stop.Kind, 0, null, null, null);
+            case { Kind: StopKind.MasteryChosen }:
+                if (_chosenTasks.Count == 0) { problem = "Tick at least one mastery task."; return null; }
+                return new StopChoice(stop.Kind, 0, null, null, null) { TaskIds = _chosenTasks.ToList() };
         }
         var option = stop.Option!;
         // Owned/remaining targets may be "already reached" right now and still make sense later in the
@@ -758,8 +796,10 @@ public sealed class QueueUi
             StopKind.Minutes => "Minutes",
             StopKind.MasteryTask => "MasteryTask",
             StopKind.MasteryTasks => "MasteryTasks",
+            StopKind.MasteryChosen => "MasteryChosen",
             _ => entry.OptionType ?? "None",
         }, entry.Amount, entry.ItemId);
+        _preferTasks = entry.TaskIds;
         // The checklist shows the entry's own slayer rules (they become the remembered picks for that master).
         if (entry.Target is CombatTarget { Kind: CombatKind.Slayer } slayer)
             _settings.SlayerRules[slayer.Master!.Data.Id] = entry.Slayer?.Copy() ?? new SlayerRules();
@@ -769,7 +809,7 @@ public sealed class QueueUi
             RefreshTargets(selectDefault: false);
             RefreshStopOptions(force: true);
         }
-        finally { _preferTarget = null; _preferStop = null; }
+        finally { _preferTarget = null; _preferStop = null; _preferTasks = null; }
         ApplyEditMode();
         Flash(ReferenceEquals(SelectedTarget, entry.Target)
             ? $"Editing {index + 1}. {entry.Label}: change it above, then press Save changes."
@@ -1039,6 +1079,7 @@ public sealed class QueueUi
     /// <summary>Fills the picker's mastery task table (called on change and about once a second).</summary>
     private void RefreshStopTasks()
     {
+        if (_taskGrid != null) { RefreshTaskChecklist(); return; }
         if (_stopTasks == null || SelectedStop is not { } stop || SelectedComponent is not { } comp || SelectedTarget is not { } target) return;
         _stopTasksAt = Time.GetTicksMsec();
         List<TaskLine> lines;
@@ -1046,6 +1087,88 @@ public sealed class QueueUi
         catch (Exception) { lines = new(); }
         string text = lines.Count > 0 ? TasksBbcode(lines) : $"[color={TipDim}]No unfinished Mastery Guild tasks for this recipe.[/color]";
         if (_stopTasks.Text != text) _stopTasks.Text = text;
+    }
+
+    /// <summary>Fills or updates the "Specific Mastery Tasks" checklist (rows are rebuilt only when the task list changes).</summary>
+    private void RefreshTaskChecklist()
+    {
+        if (_taskGrid == null || SelectedComponent is not { } comp || SelectedTarget is not { } target) return;
+        _stopTasksAt = Time.GetTicksMsec();
+        List<TaskLine> lines;
+        try { lines = _manager.PreviewTasks(comp, target, StopKind.MasteryChosen).Where(l => l.Id.Length > 0).ToList(); }
+        catch (Exception) { lines = new(); }
+
+        if (lines.Count != _taskRows.Count || lines.Any(l => !_taskRows.ContainsKey(l.Id)))
+        {
+            foreach (var child in _taskGrid.GetChildren())
+            {
+                _taskGrid.RemoveChild(child);
+                child.QueueFree();
+            }
+            _taskRows.Clear();
+            _chosenTasks.IntersectWith(lines.Select(l => l.Id)); // finished tasks drop out
+            foreach (var line in lines)
+            {
+                string id = line.Id;
+                var check = new CheckBox { ButtonPressed = _chosenTasks.Contains(id), FocusMode = Control.FocusModeEnum.None };
+                check.Toggled += on =>
+                {
+                    if (on) _chosenTasks.Add(id); else _chosenTasks.Remove(id);
+                    UpdateChosenSummary();
+                };
+                _taskGrid.AddChild(check);
+                var name = new RichTextLabel { BbcodeEnabled = true, FitContent = true, ScrollActive = false, Text = line.Bbcode,
+                    AutowrapMode = TextServer.AutowrapMode.Off, SizeFlagsHorizontal = Control.SizeFlags.ExpandFill,
+                    SizeFlagsVertical = Control.SizeFlags.ShrinkCenter };
+                foreach (var size in new[] { "normal_font_size", "bold_font_size" }) name.AddThemeFontSizeOverride(size, 13);
+                name.AddThemeColorOverride("default_color", new Color(TipText));
+                // Clicking the text ticks the box too.
+                name.GuiInput += ev =>
+                {
+                    if (ev is InputEventMouseButton { ButtonIndex: MouseButton.Left, Pressed: true }) check.ButtonPressed = !check.ButtonPressed;
+                };
+                _taskGrid.AddChild(name);
+                var progress = new Label { HorizontalAlignment = HorizontalAlignment.Right };
+                progress.AddThemeFontSizeOverride("font_size", 13);
+                progress.AddThemeColorOverride("font_color", new Color(TipDim));
+                _taskGrid.AddChild(progress);
+                var eta = new Label();
+                eta.AddThemeFontSizeOverride("font_size", 13);
+                _taskGrid.AddChild(eta);
+                _taskRows[id] = (progress, eta);
+            }
+        }
+
+        foreach (var line in lines)
+        {
+            var (progress, eta) = _taskRows[line.Id];
+            if (progress.Text != line.Progress) progress.Text = line.Progress;
+            if (eta.Text != line.Eta) eta.Text = line.Eta;
+            eta.AddThemeColorOverride("font_color", new Color(line.OutOfMaterials ? TipRed : TipGold));
+        }
+        UpdateChosenSummary(lines.Count);
+    }
+
+    /// <summary>"2 of 5 tasks ticked · ~2h 10m for all" above the checklist.</summary>
+    private void UpdateChosenSummary(int? total = null)
+    {
+        if (_chosenSummary == null) return;
+        total ??= _taskRows.Count;
+        string text;
+        if (total == 0) text = "No unfinished Mastery Guild tasks for this recipe.";
+        else if (_chosenTasks.Count == 0) text = "Tick the tasks to finish before the queue moves on:";
+        else
+        {
+            text = $"{_chosenTasks.Count} of {total} task{(total == 1 ? "" : "s")} ticked";
+            Eta? eta = null;
+            if (SelectedComponent is { } comp && SelectedTarget is { } target)
+            {
+                try { eta = _manager.PreviewEta(comp, target, new StopChoice(StopKind.MasteryChosen, 0, null, null, null) { TaskIds = _chosenTasks.ToList() }); }
+                catch (Exception) { /* best effort */ }
+            }
+            text += eta is { Kind: EtaKind.Known } known ? $"  ·  {known.Short()} for all ticked" : "  ·  run until all ticked are done";
+        }
+        if (_chosenSummary.Text != text) _chosenSummary.Text = text;
     }
 
     /// <summary>
@@ -1148,7 +1271,7 @@ public sealed class QueueUi
         if (_panel.Size.X > fit.X + 0.5f || _panel.Size.Y > fit.Y + 0.5f) _panel.ResetSize();
         UpdateHover();
         UpdateNotice();
-        if (_stopTasks != null && _stopTasks.IsVisibleInTree() && Time.GetTicksMsec() - _stopTasksAt > 1000) RefreshStopTasks();
+        if ((_stopTasks ?? (Control?)_taskGrid) is { } tasksView && tasksView.IsVisibleInTree() && Time.GetTicksMsec() - _stopTasksAt > 1000) RefreshStopTasks();
         var screen = Layer.GetViewport().GetVisibleRect().Size;
 
         if (!_positioned && screen.X > 0)

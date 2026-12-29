@@ -137,6 +137,10 @@ public sealed class QueueManager
 
             _savePath = BuildSavePath(game);
             SlayerLog.FileSink = AppendSlayerLog;
+            SlayerLog.Clock = () => _gameClock;
+            // Offline progress replays the time since this save: the game clock starts there.
+            var savedAt = game.LoadedSaveTimestamp.ToUniversalTime();
+            _gameClock = savedAt > DateTime.UtcNow.AddDays(-30) && savedAt <= DateTime.UtcNow ? savedAt : DateTime.UtcNow;
             var run = LoadFromDisk();
             Status = _entries.Count == 0 ? "Pick a skill and target, then press \"Add\"." : "Ready.";
             if (run != null) TryResume(game, run);
@@ -156,6 +160,7 @@ public sealed class QueueManager
             UnsubscribeCombat();
             CombatAdapter.Game = null;
             SlayerLog.FileSink = null;
+            SlayerLog.Clock = null;
             _game = null;
             foreach (var e in _entries) e.EndRun();
             _entries.Clear();
@@ -300,6 +305,7 @@ public sealed class QueueManager
             ItemId = stop.ItemId,
             StopLabel = stop.Label,
             Slayer = target is CombatTarget { Kind: CombatKind.Slayer } && stop.Slayer is { IsEmpty: false } rules ? rules.Copy() : null,
+            TaskIds = stop.Kind == StopKind.MasteryChosen && stop.TaskIds is { } ids ? new List<string>(ids) : null,
         };
         Resolve(entry);
         return entry;
@@ -462,7 +468,7 @@ public sealed class QueueManager
             EntityId = s.EntityId, ComponentId = s.ComponentId, TargetKey = s.TargetKey,
             Label = s.Label, Kind = s.Kind, Amount = s.Amount,
             OptionType = s.OptionType, ItemId = s.ItemId, StopLabel = s.StopLabel,
-            Carried = s.Progress, Slayer = s.Slayer, SlayerLog = s.SlayerLog,
+            Carried = s.Progress, Slayer = s.Slayer, SlayerLog = s.SlayerLog, TaskIds = s.TaskIds,
         };
         Resolve(entry);
         return entry;
@@ -739,7 +745,9 @@ public sealed class QueueManager
         System.Threading.Interlocked.Increment(ref TicksSeen);
         lock (Sync)
         {
-            if (!Running || _game == null) return;
+            if (_game == null) return;
+            AdvanceClock(_game);
+            if (!Running) return;
 
             if (_resumePending) SettleResume();
 
@@ -797,6 +805,21 @@ public sealed class QueueManager
             // materials, stopped by the player...). Move on.
             StartFrom(_startAt >= 0 ? _startAt : CurrentIndex + 1);
         }
+    }
+
+    /// <summary>
+    /// Game time (UTC) for log entries. Online it is the real clock. While the game replays offline
+    /// time (hours in seconds), it moves one tick per simulated tick from where the game left off.
+    /// </summary>
+    private DateTime _gameClock = DateTime.UtcNow;
+
+    private void AdvanceClock(Game game)
+    {
+        var now = DateTime.UtcNow;
+        bool offline;
+        try { offline = game.Flags.IsOffline; } catch (Exception) { offline = false; }
+        _gameClock = offline ? _gameClock.AddMilliseconds(Constants.TickInterval) : now;
+        if (_gameClock > now) _gameClock = now;
     }
 
     private void StartFrom(int index)
@@ -1116,11 +1139,11 @@ public sealed class QueueManager
     }
 
     /// <summary>One line in slayer_&lt;character&gt;.log, next to the queue file (none in the self-test's scratch queue).</summary>
-    private void AppendSlayerLog(string text)
+    private void AppendSlayerLog(DateTime utc, string text)
     {
         if (_savePath is not { } path) return;
         string file = Path.Combine(Path.GetDirectoryName(path)!, "slayer_" + Path.GetFileNameWithoutExtension(path)["queue_".Length..] + ".log");
-        File.AppendAllText(file, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss}  {text}{System.Environment.NewLine}");
+        File.AppendAllText(file, $"{utc.ToLocalTime():yyyy-MM-dd HH:mm:ss}  {text}{System.Environment.NewLine}");
     }
 
     private SavedRun? LoadFromDisk()

@@ -300,7 +300,15 @@ internal sealed class CombatAdapter : IActionAdapter
                 long spent = Math.Max(0, before - Have(currency));
                 log.Extensions++;
                 int more = master.TaskLength - length;
-                log.Add($"Extended {Name(current)} ({(more > 0 ? $"+{more:N0} kills, " : "")}{Cost(spent, currency)})", currency.DisplayName.Text, spent);
+                // Net for the whole task: coins per kill x task kills, minus what the extension cost
+                // (plain: no task doubling). Shown instead of the cost, to see if the farm pays.
+                string result = Cost(spent, currency);
+                if (RewardPerKill(master, current) is { } reward && ReferenceEquals(reward.Currency, currency))
+                {
+                    long net = reward.Quantity * master.TaskLength - spent;
+                    result = $"net {(net >= 0 ? "+" : "\u2212")}{Math.Abs(net):N0} {currency.DisplayName.Text}";
+                }
+                log.Add($"Extended {Name(current)} ({(more > 0 ? $"+{more:N0} kills, " : "")}{result})", currency.DisplayName.Text, spent);
                 changed?.Invoke();
             }
         }
@@ -313,6 +321,17 @@ internal sealed class CombatAdapter : IActionAdapter
             log.TaskProgress = master.TaskProgress;
             changed?.Invoke();
         }
+    }
+
+    /// <summary>Slayer currency the master pays per kill of <paramref name="enemy"/> (as the game's task panel shows it).</summary>
+    private static GamesByMalcs.Melvor2.Data.Currencies.CurrencyQuantity? RewardPerKill(ActiveSlayerMaster master, Enemy enemy)
+    {
+        try
+        {
+            master.Stats.SetInput("EnemyHitpoints", enemy.BaseMaxHitpoints);
+            return master.Stats.RewardCurrency.Value;
+        }
+        catch (Exception) { return null; }
     }
 
     private static string Name(Enemy? e) => e == null ? "?" : ((IDescribedObject)e).DisplayName.Text;

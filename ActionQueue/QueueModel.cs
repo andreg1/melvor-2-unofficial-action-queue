@@ -29,6 +29,8 @@ public enum StopKind
     MasteryTasks = 6,
     /// <summary>Until any one unfinished Mastery Guild task for this recipe completes.</summary>
     MasteryTask = 7,
+    /// <summary>Until the Mastery Guild tasks the user picked (TaskIds) are all complete.</summary>
+    MasteryChosen = 8,
 }
 
 /// <summary>Persisted form of an entry.</summary>
@@ -49,6 +51,8 @@ public sealed class SavedEntry
     public SlayerRules? Slayer { get; set; }
     /// <summary>Slayer entries: what the rules did so far (rerolls, extensions, latest events).</summary>
     public SlayerLog? SlayerLog { get; set; }
+    /// <summary>MasteryChosen: the picked Mastery Guild task ids.</summary>
+    public List<string>? TaskIds { get; set; }
 }
 
 /// <summary>Slayer task rules (enemy ids): reroll a task for a "don't fight" monster, extend tasks for "extend" ones.</summary>
@@ -77,15 +81,18 @@ public sealed class SlayerLog
     public string? TaskId { get; set; }
     public int TaskProgress { get; set; }
 
-    /// <summary>Set by QueueManager: appends one line to the character's slayer log file.</summary>
-    [System.Text.Json.Serialization.JsonIgnore] internal static Action<string>? FileSink;
+    /// <summary>Set by QueueManager: appends one line (with its game time, UTC) to the character's slayer log file.</summary>
+    [System.Text.Json.Serialization.JsonIgnore] internal static Action<DateTime, string>? FileSink;
+    /// <summary>Set by QueueManager: the game's time (UTC), which runs behind the real clock while offline progress catches up.</summary>
+    [System.Text.Json.Serialization.JsonIgnore] internal static Func<DateTime>? Clock;
 
     internal void Add(string text, string? currency, long spent)
     {
         if (currency != null && spent > 0) Spent[currency] = (Spent.TryGetValue(currency, out var s) ? s : 0) + spent;
-        Lines.Add(new SlayerLogLine { Utc = DateTime.UtcNow, Text = text });
+        var when = Clock?.Invoke() ?? DateTime.UtcNow;
+        Lines.Add(new SlayerLogLine { Utc = when, Text = text });
         if (Lines.Count > MaxLines) Lines.RemoveRange(0, Lines.Count - MaxLines);
-        try { FileSink?.Invoke(text); } catch (Exception) { /* the log file is best effort */ }
+        try { FileSink?.Invoke(when, text); } catch (Exception) { /* the log file is best effort */ }
     }
 
     /// <summary>"skipped 12, extended 3" (empty when nothing happened yet).</summary>
@@ -158,6 +165,8 @@ public sealed class QueueEntry
     public SlayerRules? Slayer { get; set; }
     /// <summary>Slayer entries: what the rules did (null until they first do something).</summary>
     public SlayerLog? SlayerLog { get; set; }
+    /// <summary>MasteryChosen: the picked Mastery Guild task ids.</summary>
+    public List<string>? TaskIds { get; set; }
 
     // Resolved at runtime (null when the save doesn't have this content).
     public ActionComponent? Component { get; set; }
@@ -260,6 +269,11 @@ public sealed class QueueEntry
                 _masteryTasks = MasteryStops.RecipeTasks(Component!, Target!).Where(t => !t.IsComplete).ToList();
                 if (_masteryTasks.Count == 0) return "recipe mastery tasks already complete";
                 break;
+            case StopKind.MasteryChosen:
+                _masteryTasks = MasteryStops.RecipeTasks(Component!, Target!)
+                    .Where(t => TaskIds?.Contains(t.Task.Id) == true && !t.IsComplete).ToList();
+                if (_masteryTasks.Count == 0) return "chosen mastery tasks already complete";
+                break;
             case StopKind.GameOption:
                 var option = StopOptions.Build(Component!, Target!).FirstOrDefault(o => StopOptions.TypeKey(o) == OptionType);
                 if (option == null) return "stop condition not available for this recipe";
@@ -342,7 +356,7 @@ public sealed class QueueEntry
         StopKind.Level => Experience is { } xp && xp.Level >= (int)Amount,
         StopKind.GameOption => _goal?.IsComplete == true || _condition?.IsMet == true,
         StopKind.MasteryUnlock => _masteryBonus?.Requirements.AreMet == true,
-        StopKind.MasteryTasks => _masteryTasks != null && _masteryTasks.All(t => t.IsComplete),
+        StopKind.MasteryTasks or StopKind.MasteryChosen => _masteryTasks != null && _masteryTasks.All(t => t.IsComplete),
         StopKind.MasteryTask => _masteryTasks != null && _masteryTasks.Any(t => t.IsComplete),
         _ => false,
     };
@@ -394,6 +408,11 @@ public sealed class QueueEntry
                 return active && _masteryTasks != null
                     ? $"until next mastery task ({_masteryTasks.Count} unfinished)"
                     : "until next mastery task";
+            case StopKind.MasteryChosen:
+                int n = TaskIds?.Count ?? 0;
+                return active && _masteryTasks != null
+                    ? $"until {n} chosen mastery task{(n == 1 ? "" : "s")} ({n - _masteryTasks.Count(t => !t.IsComplete)}/{n})"
+                    : $"until {n} chosen mastery task{(n == 1 ? "" : "s")}";
             default:
                 return "until it stops";
         }
@@ -424,6 +443,7 @@ public sealed class QueueEntry
         Label = Label, Kind = Kind, Amount = Amount,
         OptionType = OptionType, ItemId = ItemId, StopLabel = StopLabel,
         Progress = Carried, Slayer = Slayer, SlayerLog = SlayerLog,
+        TaskIds = TaskIds is { } ids ? new List<string>(ids) : null,
     };
 
     /// <summary>" · don't fight 3, extend 2" for slayer entries with rules, else "".</summary>
@@ -443,4 +463,6 @@ public sealed record StopChoice(StopKind Kind, double Amount, string? OptionType
 {
     /// <summary>Slayer entries: reroll/extend rules.</summary>
     public SlayerRules? Slayer { get; init; }
+    /// <summary>MasteryChosen: the picked Mastery Guild task ids.</summary>
+    public List<string>? TaskIds { get; init; }
 }

@@ -109,7 +109,7 @@ internal sealed class RateBook
 /// from rates measured on earlier runs, then from the game's per-recipe stats.
 /// </summary>
 /// <summary>One mastery task in the hover box: BBCode description, percent done, estimate.</summary>
-public sealed record TaskLine(string Bbcode, string Progress, string Eta, bool OutOfMaterials);
+public sealed record TaskLine(string Bbcode, string Progress, string Eta, bool OutOfMaterials, string Id = "");
 
 internal static class Estimator
 {
@@ -284,7 +284,7 @@ internal static class Estimator
         e.ElapsedAtLastAction = e.ElapsedMs;
         e.BaseProgress = SafeProgress(e);
         e.TaskBase = null;
-        if (e.Kind is StopKind.MasteryTask or StopKind.MasteryTasks && e.MasteryTaskList is { } tasks)
+        if (e.Kind is StopKind.MasteryTask or StopKind.MasteryTasks or StopKind.MasteryChosen && e.MasteryTaskList is { } tasks)
         {
             e.TaskBase = new Dictionary<object, double>(ReferenceEqualityComparer.Instance);
             foreach (var t in tasks)
@@ -376,7 +376,7 @@ internal static class Estimator
 
         // If the stop condition itself can't be estimated, say so ("?") rather than showing the time
         // until materials run out as if it were the estimate.
-        if (e.Kind is StopKind.MasteryTask or StopKind.MasteryTasks)
+        if (e.Kind is StopKind.MasteryTask or StopKind.MasteryTasks or StopKind.MasteryChosen)
             return MasteryActions(e, isCurrent, stats) is { } needed ? Capped(needed) : Eta.Unknown;
 
         if (e.Kind == StopKind.UntilStopped)
@@ -552,6 +552,9 @@ internal static class Estimator
             e.EstimateTasks = MasteryStops.RecipeTasks(e.Component!, e.Target!);
             e.EstimateTasksAt = now;
         }
+        // "Specific Mastery Tasks": only the picked ones.
+        if (!all && e.Kind == StopKind.MasteryChosen && e.TaskIds is { } ids)
+            return e.EstimateTasks.Where(t => ids.Contains(t.Task.Id)).ToList();
         return e.EstimateTasks;
     }
 
@@ -600,7 +603,8 @@ internal static class Estimator
     private static void ApplyTaskFlows(QueueEntry e, bool isCurrent, double actions)
     {
         if (s_taskLedger == null) return;
-        var needs = TaskNeeds(e, isCurrent, Stats(e.Target!));
+        // Every action advances all the recipe's tasks, picked or not.
+        var needs = TaskNeeds(e, isCurrent, Stats(e.Target!), all: e.Kind == StopKind.MasteryChosen);
         // "Next Mastery Task" stops when one task completes. Others the estimate says finish on the same
         // action (rounding, e.g. 25,000 trees vs 75,000 sticks) are still separate steps: leave them one
         // action short, so the next entry gets them instead of all completing here.
@@ -624,7 +628,7 @@ internal static class Estimator
     public static List<TaskLine> TaskBreakdown(QueueEntry e, bool isCurrent)
     {
         var lines = new List<TaskLine>();
-        if (e.Kind is not (StopKind.MasteryTask or StopKind.MasteryTasks) || !e.IsResolved) return lines;
+        if (e.Kind is not (StopKind.MasteryTask or StopKind.MasteryTasks or StopKind.MasteryChosen) || !e.IsResolved) return lines;
         try
         {
             var stats = Stats(e.Target!);
@@ -633,6 +637,7 @@ internal static class Estimator
             foreach (var need in TaskNeeds(e, isCurrent, stats, all: true))
             {
                 if (need.Task.IsComplete) continue; // only what's left to do (earlier entries' tasks stay, marked)
+                if (e.Kind == StopKind.MasteryChosen && e.TaskIds is { } ids && !ids.Contains(need.Task.Task.Id)) continue;
                 string name = TaskName(need.Task);
                 // Goal descriptions already show the game's "done / needed"; add the forecast percentage.
                 string progress = need.Progress is { } p && p.needed > 0 ? $"{Math.Clamp(p.done / p.needed, 0, 1):P0}" : "";
@@ -643,7 +648,7 @@ internal static class Estimator
                 else if (msPer is { } msLuck && LuckPerAction(e, need.Task, stats) is { } luck)
                     eta = $"1 every ~{Eta.Format(msLuck / luck)}"; // chance-based: average time per occurrence
                 else eta = "?";
-                lines.Add(new TaskLine(name, progress, eta, !need.Done && eta.Contains("materials")));
+                lines.Add(new TaskLine(name, progress, eta, !need.Done && eta.Contains("materials"), need.Task.Task.Id));
             }
         }
         catch (Exception) { /* tooltip is best effort */ }

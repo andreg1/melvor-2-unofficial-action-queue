@@ -71,8 +71,10 @@ The panel appears minimized each time you load a character. Drag its title to mo
      - **Next Mastery Task** runs until any one unfinished Mastery Guild task for this recipe completes.
      - **Recipe Mastery Tasks** runs until every Mastery Guild task that mentions this recipe or
        its products is complete.
-     - Picking either one shows the recipe's tasks under the Stop Condition, with progress and estimates.
-     - Both only appear when the recipe has such tasks. (Entries added with the old
+     - **Specific Mastery Tasks** lists the recipe's unfinished tasks with tick boxes. The entry runs
+       until every task you tick is complete, then the queue moves on. Tasks you didn't tick don't stop it.
+     - Picking one shows the recipe's tasks under the Stop Condition, with progress and estimates.
+     - They only appear when the recipe has such tasks. (Entries added with the old
        "Next Mastery Unlock" option still work.)
    - The list shows how long **None** would run (until out of materials) if started now.
 3. Press **Add to end** or **Add to start** (the picked recipe is named just above them).
@@ -133,7 +135,7 @@ How the queue behaves:
   runs usually do a little better. Chance drops (bird nests, seeds, gems, fishing specials) count as quantity x chance,
   the average. Luck-based mastery tasks (early breaks, instant cuts, double damage, skipped steps, preservation,
   astrology events) show an average such as "1 every ~3h" from the chance and action speed. Mastery task stops use each task's own progress (e.g. 1,787 / 2,500): "Next
-  Mastery Task" shows the soonest task, "Recipe Mastery Tasks" the slowest. "no end" marks entries
+  Mastery Task" shows the soonest task, "Recipe Mastery Tasks" and "Specific Mastery Tasks" the slowest. "no end" marks entries
   that only stop when you stop them. Entries are estimated in queue order: each one counts the items earlier entries
   are expected to make and use. A **red** time means the entry will run out of materials before
   its stop condition; hover the row for details (and, for mastery stops, each task's estimate). For
@@ -170,9 +172,11 @@ Combat:
     "don't fight 3, extend 2".
   - **Slayer log:** hovering a slayer entry shows its log: totals, currency spent and the latest
     15 events with their times ("New task: Wolf (40 kills)", "Skipped Ghost → Wolf (40 kills), 3
-    rerolls, 3,600 Slayer Coins", "Extended Black Dragon (+50 kills, 5,000 Slayer Coins)"). Once
+    rerolls, 3,600 Slayer Coins", "Extended Black Dragon (+50 kills, net +7,500 Slayer Coins)", which is
+    the whole task's Slayer Coins per kill × kills minus the extension cost, so you see whether the
+    farm pays). Once
     something is rerolled or extended the row also shows the counts (e.g. "rerolled 12, extended 3").
-    The log belongs to the queue entry (all tasks it fights, not one log per monster) and is kept
+    Events during offline progress get the game time they happened at, not the time the game caught up. The log belongs to the queue entry (all tasks it fights, not one log per monster) and is kept
     across restarts.
     Every event is also appended to `slayer_<character>.log` in the mod's data folder (next to the
     queue file), for the full history.
