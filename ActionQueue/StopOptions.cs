@@ -159,7 +159,10 @@ public static class StopOptions
         var items = CombatDropItems(target);
         if (items.Count > 0)
         {
-            yield return new GainProductStopOption(component, items, Array.Empty<Currency>());
+            // Drops are added through the combat entity's Loot component, whose inventory raises its own
+            // ItemAdded events; the combat action's inventory never sees them, so "gained" must watch Loot.
+            IInventoryWalletComponent gains = (component.Entity as GamesByMalcs.Melvor2.Entities.Combat.CombatEntity)?.Loot ?? (IInventoryWalletComponent)component;
+            yield return new GainProductStopOption(gains, items, Array.Empty<Currency>());
             yield return new OwnProductStopOption(component, items, Array.Empty<Currency>());
         }
         var entities = CombatAdapter.Game?.Entities.GetAllObjects().ToList() ?? new();
