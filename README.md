@@ -76,6 +76,11 @@ The panel appears minimized each time you load a character. Drag its title to mo
      - Picking one shows the recipe's tasks under the Stop Condition, with progress and estimates.
      - They only appear when the recipe has such tasks. (Entries added with the old
        "Next Mastery Unlock" option still work.)
+   - **Until X runs out** (one per consumable in use): runs until a potion, oven mitts, catalyst or other
+     toolbelt item that gets used up is gone from the skill's toolbelt, or until the selected fishing bait
+     (or a hunting animal's bait) runs out in the bank. **Until any consumable runs out** appears when
+     more than one is in use. Only items equipped or selected now are listed; if the item isn't there
+     when the entry's turn comes, the entry is skipped.
    - The list shows how long **None** would run (until out of materials) if started now.
 3. Press **Add to end** or **Add to start** (the picked recipe is named just above them).
    Add to start puts the entry where the queue goes next: right after the running entry, so it runs

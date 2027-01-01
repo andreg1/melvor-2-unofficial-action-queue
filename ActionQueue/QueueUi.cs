@@ -600,6 +600,16 @@ public sealed class QueueUi
                 }
             }
         }
+        if (comp != null && target != null)
+        {
+            // Potions, oven mitts, bait...: what this skill is using up right now.
+            var used = Consumables.InUse(comp, target);
+            foreach (var item in used)
+                _stopEntries.Add(new StopEntry(ConsumablePrefix + item.Id,
+                    $"Until {item.DisplayName.GetPluralText(1)} runs out ({Consumables.Left(comp, target, item):N0} left)", StopKind.Consumable, null));
+            if (used.Count > 1)
+                _stopEntries.Add(new StopEntry(ConsumablePrefix + Consumables.Any, "Until any consumable runs out", StopKind.Consumable, null));
+        }
         if (target is not CombatTarget) // combat: kills, levels and drops only
             _stopEntries.Add(new StopEntry("Minutes", "Time (minutes)", StopKind.Minutes, null));
         foreach (var e in _stopEntries) _stop.AddItem(e.Label);
@@ -640,6 +650,13 @@ public sealed class QueueUi
                 catch (Exception) { /* best effort */ }
                 if (eta is { Kind: EtaKind.Known } known)
                     text += $"  ·  {known.Short()} until out of materials";
+            }
+            else if (comp != null && target != null && entry.Kind == StopKind.Consumable)
+            {
+                Eta? eta = null;
+                try { eta = _manager.PreviewEta(comp, target, new StopChoice(StopKind.Consumable, 0, null, entry.Key[ConsumablePrefix.Length..], null)); }
+                catch (Exception) { /* best effort */ }
+                if (eta is { Kind: EtaKind.Known } known) text += $"  ·  {known.Short()}";
             }
             if (_stop.GetItemText(i) != text) _stop.SetItemText(i, text);
         }
@@ -745,6 +762,12 @@ public sealed class QueueUi
                 return new StopChoice(StopKind.Minutes, _settings.Minutes, null, null, null);
             case { Kind: StopKind.MasteryUnlock or StopKind.MasteryTasks or StopKind.MasteryTask }:
                 return new StopChoice(stop.Kind, 0, null, null, null);
+            case { Kind: StopKind.Consumable }:
+            {
+                string id = stop.Key[ConsumablePrefix.Length..];
+                string? name = id == Consumables.Any ? null : Consumables.Find(id)?.DisplayName.GetPluralText(1);
+                return new StopChoice(StopKind.Consumable, 0, null, id, name);
+            }
             case { Kind: StopKind.MasteryChosen }:
                 if (_chosenTasks.Count == 0) { problem = "Tick at least one mastery task."; return null; }
                 return new StopChoice(stop.Kind, 0, null, null, null) { TaskIds = _chosenTasks.ToList() };
@@ -797,6 +820,7 @@ public sealed class QueueUi
             StopKind.MasteryTask => "MasteryTask",
             StopKind.MasteryTasks => "MasteryTasks",
             StopKind.MasteryChosen => "MasteryChosen",
+            StopKind.Consumable => ConsumablePrefix + entry.ItemId,
             _ => entry.OptionType ?? "None",
         }, entry.Amount, entry.ItemId);
         _preferTasks = entry.TaskIds;
@@ -823,6 +847,8 @@ public sealed class QueueUi
         try { RefreshStopOptions(force: true); } catch (Exception) { /* back to the "Selected: …" line; best effort */ }
         if (message != null) Flash(message);
     }
+
+    private const string ConsumablePrefix = "Consumable:";
 
     private const string EmptyText = "The queue is empty.\n\n1. Pick a skill and what to do above.\n2. Pick a stop condition and press \"Add to end\" (or \"Add to start\"). Nothing is interrupted.\n3. Repeat, then press Start.";
 

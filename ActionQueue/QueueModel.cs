@@ -31,6 +31,8 @@ public enum StopKind
     MasteryTask = 7,
     /// <summary>Until the Mastery Guild tasks the user picked (TaskIds) are all complete.</summary>
     MasteryChosen = 8,
+    /// <summary>Until a consumable runs out (ItemId; Consumables.Any = whichever of those in use runs out first).</summary>
+    Consumable = 9,
 }
 
 /// <summary>Persisted form of an entry.</summary>
@@ -185,6 +187,9 @@ public sealed class QueueEntry
     private Condition? _condition;
     private GamesByMalcs.Melvor2.Components.MasteryGuild.MasteryGuildBonus? _masteryBonus;
     private List<GamesByMalcs.Melvor2.Components.MasteryGuild.ActiveMasteryGuildTask>? _masteryTasks;
+    private List<GamesByMalcs.Melvor2.Data.Items.Item>? _consumables;
+    /// <summary>Consumables this entry watches (while running).</summary>
+    internal List<GamesByMalcs.Melvor2.Data.Items.Item>? ConsumableList => _consumables;
 
     // Estimation (see Estimator): where the current run started, and the stop option used to read items.
     internal int BaseActions;
@@ -274,6 +279,15 @@ public sealed class QueueEntry
                     .Where(t => TaskIds?.Contains(t.Task.Id) == true && !t.IsComplete).ToList();
                 if (_masteryTasks.Count == 0) return "chosen mastery tasks already complete";
                 break;
+            case StopKind.Consumable:
+                var inUse = Consumables.InUse(Component!, Target!);
+                _consumables = ItemId == Consumables.Any ? inUse : inUse.Where(i => i.Id == ItemId).ToList();
+                if (_consumables.Count == 0)
+                {
+                    _consumables = null;
+                    return ItemId == Consumables.Any ? "no consumables equipped" : $"{StopLabel ?? "the consumable"}: none left or not equipped";
+                }
+                break;
             case StopKind.GameOption:
                 var option = StopOptions.Build(Component!, Target!).FirstOrDefault(o => StopOptions.TypeKey(o) == OptionType);
                 if (option == null) return "stop condition not available for this recipe";
@@ -347,6 +361,7 @@ public sealed class QueueEntry
         _condition = null;
         _masteryBonus = null;
         _masteryTasks = null;
+        _consumables = null;
     }
 
     public bool IsConditionMet() => Kind switch
@@ -358,6 +373,7 @@ public sealed class QueueEntry
         StopKind.MasteryUnlock => _masteryBonus?.Requirements.AreMet == true,
         StopKind.MasteryTasks or StopKind.MasteryChosen => _masteryTasks != null && _masteryTasks.All(t => t.IsComplete),
         StopKind.MasteryTask => _masteryTasks != null && _masteryTasks.Any(t => t.IsComplete),
+        StopKind.Consumable => _consumables != null && _consumables.Any(i => Consumables.Left(Component!, Target!, i) <= 0),
         _ => false,
     };
 
@@ -413,6 +429,14 @@ public sealed class QueueEntry
                 return active && _masteryTasks != null
                     ? $"until {n} chosen mastery task{(n == 1 ? "" : "s")} ({n - _masteryTasks.Count(t => !t.IsComplete)}/{n})"
                     : $"until {n} chosen mastery task{(n == 1 ? "" : "s")}";
+            case StopKind.Consumable:
+                string what = ItemId == Consumables.Any ? "a consumable" : StopLabel ?? "consumable";
+                if (active && _consumables != null && _consumables.Count > 0)
+                {
+                    int left = _consumables.Min(i => Consumables.Left(Component!, Target!, i));
+                    return $"until {what} runs out ({left:N0} left)";
+                }
+                return $"until {what} runs out";
             default:
                 return "until it stops";
         }

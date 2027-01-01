@@ -290,6 +290,12 @@ internal static class Estimator
             foreach (var t in tasks)
                 if (TaskProgress(t) is { } p) e.TaskBase[t] = p.done;
         }
+        else if (e.Kind == StopKind.Consumable && e.ConsumableList is { } used)
+        {
+            // How many of each consumable are left at the start (for measuring how fast they're used).
+            e.TaskBase = new Dictionary<object, double>(ReferenceEqualityComparer.Instance);
+            foreach (var item in used) e.TaskBase[item] = Consumables.Left(e.Component!, e.Target!, item);
+        }
     }
 
     /// <summary>Called by QueueEntry when a run ends: keeps what was measured for next time.</summary>
@@ -304,6 +310,8 @@ internal static class Estimator
             foreach (var (task, from) in e.TaskBase)
                 if (task is ActiveMasteryGuildTask t && TaskProgress(t) is { } p && p.done > from)
                     Rates.LearnUnits(TaskKey(e, t), (p.done - from) / actions);
+                else if (task is Item item && Consumables.Left(e.Component!, e.Target!, item) is var left && left < from && left > 0)
+                    Rates.LearnUnits(ConsumableKey(e, item), (from - left) / actions); // not when refilled or used up (the end isn't counted)
     }
 
     // ------------------------------------------------------------------ core
@@ -376,6 +384,8 @@ internal static class Estimator
 
         // If the stop condition itself can't be estimated, say so ("?") rather than showing the time
         // until materials run out as if it were the estimate.
+        if (e.Kind == StopKind.Consumable)
+            return ConsumableActions(e, isCurrent, stats) is { } lasts ? Capped(lasts) : Eta.Unknown;
         if (e.Kind is StopKind.MasteryTask or StopKind.MasteryTasks or StopKind.MasteryChosen)
             return MasteryActions(e, isCurrent, stats) is { } needed ? Capped(needed) : Eta.Unknown;
 
@@ -509,6 +519,37 @@ internal static class Estimator
             };
         }
         catch (Exception) { return null; }
+    }
+
+    // ------------------------------------------------------------------ consumables
+
+    private static string ConsumableKey(QueueEntry e, Item item) => $"{MsKey(e)}|Consumable|{item.Id}";
+
+    /// <summary>
+    /// Actions until the watched consumable (or the first of them) runs out: what's left divided by the
+    /// plain use per action (from the item's data), else the live rate, else one measured before.
+    /// </summary>
+    private static double? ConsumableActions(QueueEntry e, bool isCurrent, object? stats)
+    {
+        var items = isCurrent && e.ConsumableList != null
+            ? e.ConsumableList
+            : Consumables.InUse(e.Component!, e.Target!).Where(i => e.ItemId == Consumables.Any || i.Id == e.ItemId).ToList();
+        if (items.Count == 0) return null;
+        double? soonest = null;
+        int actions = e.ActionsDone - e.BaseActions;
+        foreach (var item in items)
+        {
+            double left = Consumables.Left(e.Component!, e.Target!, item);
+            double? per = Consumables.PerAction(e.Component!, item, StepsPerCraft(stats));
+            if (per is not > 0 && isCurrent && actions >= MinLiveActions && e.TaskBase != null
+                && e.TaskBase.TryGetValue(item, out var from) && from > left)
+                per = (from - left) / actions;
+            if (per is not > 0) per = Rates.Units(ConsumableKey(e, item));
+            if (per is not { } r || r <= 0) continue; // can't tell for this one
+            double n = Math.Ceiling(left / r);
+            soonest = soonest is { } s ? Math.Min(s, n) : n;
+        }
+        return soonest;
     }
 
     // ------------------------------------------------------------------ mastery tasks
@@ -849,7 +890,13 @@ internal static class Estimator
     private static double? Num(object? nodeOrValue)
     {
         object? v = nodeOrValue is null or double or int or long or float ? nodeOrValue : Prop(nodeOrValue, "Value");
-        return v switch { double d => d, int i => i, long l => l, float f => f, _ => null };
+        return v switch
+        {
+            double d => d, int i => i, long l => l, float f => f,
+            // Fishing's interval is a (Min, Max) range rolled uniformly each catch: use the average.
+            ValueTuple<double, double> range => (range.Item1 + range.Item2) / 2,
+            _ => null,
+        };
     }
 
     /// <summary>Items of a ValuesStatNode&lt;T&gt; (its Values are ValueStatNodes).</summary>
